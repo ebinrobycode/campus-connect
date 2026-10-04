@@ -25,6 +25,7 @@ import type {
 
 const isDemo = import.meta.env.VITE_DEMO_MODE === 'true';
 const apiBase = import.meta.env.VITE_API_URL || '/api';
+const usesHostedAdmissions = isDemo && !['localhost', '127.0.0.1'].includes(window.location.hostname);
 const today = new Date();
 const isoDaysFromNow = (days: number) => new Date(today.getTime() + days * 86_400_000).toISOString();
 
@@ -367,7 +368,7 @@ export const api = {
   },
 
   async getAdmissionIntake(): Promise<{ submissions: AdmissionSubmission[]; links: AdmissionFormLink[] }> {
-    if (!isDemo) {
+    if (!isDemo || usesHostedAdmissions) {
       const [submissions, links] = await Promise.all([
         request<{ submissions: AdmissionSubmission[] }>('/admin/admission-submissions'),
         request<{ links: AdmissionFormLink[] }>('/admin/admission-links'),
@@ -382,7 +383,7 @@ export const api = {
   },
 
   async openAdmissionDocument(id: string, index: number): Promise<void> {
-    if (isDemo) {
+    if (isDemo && !usesHostedAdmissions) {
       const preview = window.open('about:blank', '_blank');
       if (!preview) throw new Error('Allow pop-ups for CampusConnect to view this PDF.');
       preview.opener = null;
@@ -404,7 +405,7 @@ export const api = {
   async createAdmissionFormLink(): Promise<{ link: AdmissionFormLink; url: string }> {
     let link: AdmissionFormLink;
     let token: string;
-    if (!isDemo) {
+    if (!isDemo || usesHostedAdmissions) {
       const result = await request<{ link: AdmissionFormLink; token: string }>('/admin/admission-links', { method: 'POST' });
       link = result.link;
       token = result.token;
@@ -419,7 +420,7 @@ export const api = {
   },
 
   async getPublicAdmissionLink(token: string): Promise<{ expiresAt: string; courses: Course[] }> {
-    if (!isDemo) {
+    if (!isDemo || usesHostedAdmissions) {
       const [result, courseResult] = await Promise.all([
         request<{ expiresAt: string }>(`/public/admission-links/${encodeURIComponent(token)}`),
         request<{ courses: Course[] }>('/courses'),
@@ -433,7 +434,7 @@ export const api = {
   },
 
   async submitPublicAdmission(token: string, input: AdmissionSubmissionInput, files: File[]): Promise<{ applicationId: string }> {
-    if (!isDemo) {
+    if (!isDemo || usesHostedAdmissions) {
       const form = new FormData();
       Object.entries(input).forEach(([key, value]) => form.append(key, String(value)));
       files.forEach((file) => form.append('documents', file));
@@ -463,7 +464,7 @@ export const api = {
   },
 
   async importAdmissionCsv(students: AdmissionSubmissionInput[]): Promise<{ importedCount: number; skipped: Array<{ row: number; reason: string }> }> {
-    if (!isDemo) return request('/admin/admissions/import', { method: 'POST', body: JSON.stringify({ students }) });
+    if (!isDemo || usesHostedAdmissions) return request('/admin/admissions/import', { method: 'POST', body: JSON.stringify({ students }) });
     const imported: AdmissionSubmission[] = [];
     const skipped: Array<{ row: number; reason: string }> = [];
     students.forEach((student, index) => {
@@ -480,7 +481,7 @@ export const api = {
   },
 
   async reviewAdmissionSubmission(id: string, input: { status: Exclude<AdmissionSubmissionStatus, 'submitted'>; reviewerNotes: string; documentsReviewed: boolean }): Promise<{ status: AdmissionSubmissionStatus; credentials?: AdmissionCredentials }> {
-    if (!isDemo) return request(`/admin/admission-submissions/${id}`, { method: 'PATCH', body: JSON.stringify(input) });
+    if (!isDemo || usesHostedAdmissions) return request(`/admin/admission-submissions/${id}`, { method: 'PATCH', body: JSON.stringify(input) });
     const submission = demoAdmissionSubmissions.find((item) => item.id === id);
     if (!submission) throw new Error('Admission application not found.');
     if (submission.status === 'approved') throw new Error('This student account has already been created.');
