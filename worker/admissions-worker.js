@@ -1,4 +1,5 @@
 const STATIC_ASSETS = __CAMPUSCONNECT_STATIC_ASSETS__;
+const LEGACY_FORM_TOKEN_HASHES = new Set(['9cd5bac49d63d0d6429817914d9e3773cd50130b3a1122938bd00c49e0dc9ba3']);
 
 const COURSES = [
   { id: 'course-cse', code: 'BTECH-CSE', name: 'B.Tech Computer Science & Engineering', department: 'Computer Science & Engineering', durationYears: 4, annualFee: 85000, seats: 60, eligibility: 'Minimum 50% in Physics, Chemistry and Mathematics' },
@@ -48,9 +49,21 @@ const submissionFromRow = (row) => ({
 
 async function activeLink(env, token) {
   if (!/^[0-9a-f]{64}$/i.test(token)) return null;
-  return env.DB.prepare(`SELECT id, expires_at FROM admission_links
+  const tokenHash = await hashToken(token);
+  let link = await env.DB.prepare(`SELECT id, expires_at FROM admission_links
     WHERE token_hash = ? AND is_active = 1 AND expires_at > ? LIMIT 1`)
-    .bind(await hashToken(token), new Date().toISOString()).first();
+    .bind(tokenHash, new Date().toISOString()).first();
+  if (!link && LEGACY_FORM_TOKEN_HASHES.has(tokenHash)) {
+    const createdAt = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 30 * 86_400_000).toISOString();
+    await env.DB.prepare(`INSERT OR IGNORE INTO admission_links
+      (id, token_hash, created_at, expires_at, is_active) VALUES (?, ?, ?, ?, 1)`)
+      .bind(crypto.randomUUID(), tokenHash, createdAt, expiresAt).run();
+    link = await env.DB.prepare(`SELECT id, expires_at FROM admission_links
+      WHERE token_hash = ? AND is_active = 1 AND expires_at > ? LIMIT 1`)
+      .bind(tokenHash, new Date().toISOString()).first();
+  }
+  return link;
 }
 
 async function createLink(env) {

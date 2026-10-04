@@ -369,10 +369,18 @@ export const api = {
 
   async getAdmissionIntake(): Promise<{ submissions: AdmissionSubmission[]; links: AdmissionFormLink[] }> {
     if (!isDemo || usesHostedAdmissions) {
-      const [submissions, links] = await Promise.all([
+      let [submissions, links] = await Promise.all([
         request<{ submissions: AdmissionSubmission[] }>('/admin/admission-submissions'),
         request<{ links: AdmissionFormLink[] }>('/admin/admission-links'),
       ]);
+      if (usesHostedAdmissions && demoAdmissionSubmissions.length) {
+        const registeredEmails = new Set(submissions.submissions.map((item) => item.email.toLowerCase()));
+        const localOnly = demoAdmissionSubmissions.filter((item) => !registeredEmails.has(item.email.toLowerCase()));
+        if (localOnly.length) {
+          await request('/admin/admissions/import', { method: 'POST', body: JSON.stringify({ students: localOnly }) });
+          submissions = await request<{ submissions: AdmissionSubmission[] }>('/admin/admission-submissions');
+        }
+      }
       return { submissions: submissions.submissions, links: links.links };
     }
     return wait({ submissions: demoAdmissionSubmissions, links: demoAdmissionLinks.map(({ token: _token, ...link }) => link) });
