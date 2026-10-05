@@ -1,10 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import {
+  canReceivePlacementNotifications,
   evaluatePlacementEligibility,
+  MINIMUM_PLACEMENT_SEMESTER,
   placementDriveInputSchema,
   type PlacementCandidateProfile,
   type PlacementDriveCriteria,
 } from './placement.js';
+
+describe('placement notification audience', () => {
+  it('excludes newly enrolled students and includes placement-stage students', () => {
+    expect(canReceivePlacementNotifications(1)).toBe(false);
+    expect(canReceivePlacementNotifications(MINIMUM_PLACEMENT_SEMESTER - 1)).toBe(false);
+    expect(canReceivePlacementNotifications(MINIMUM_PLACEMENT_SEMESTER)).toBe(true);
+    expect(canReceivePlacementNotifications(null)).toBe(false);
+  });
+});
 
 const futureDate = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString();
 

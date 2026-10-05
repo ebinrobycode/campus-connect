@@ -221,6 +221,7 @@ const demoCandidateProfiles: DemoCandidateProfile[] = [
 ];
 
 const demoNotifiedRecipients = new Map<string, Set<string>>();
+const MINIMUM_PLACEMENT_SEMESTER = 5;
 
 function evaluateDemoCandidate(candidate: DemoCandidateProfile, drive: PlacementDrive): PlacementCandidate {
   const normalizedSkills = new Set(candidate.skills.map((skill) => skill.toLowerCase()));
@@ -298,13 +299,27 @@ const notificationsByUser: Record<string, Notification[]> = {
 };
 
 let demoSession: User | null = null;
+let hostedStudentSession = false;
 
 function demoInbox(userId = demoSession?.id): Notification[] {
-  return userId ? notificationsByUser[userId] || [] : [];
+  if (!userId) return [];
+  const inbox = notificationsByUser[userId] || [];
+  return canReceiveDemoPlacementNotifications(userId)
+    ? inbox
+    : inbox.filter((notification) => notification.kind !== 'placement');
+}
+
+function canReceiveDemoPlacementNotifications(userId: string): boolean {
+  const user = Object.values(demoUsers).find((candidate) => candidate.id === userId);
+  const candidate = demoCandidateProfiles.find((profile) => profile.id === userId);
+  if (user?.role && user.role !== 'student') return true;
+  if (!user && !candidate) return true;
+  return (user?.semester ?? candidate?.semester ?? 0) >= MINIMUM_PLACEMENT_SEMESTER;
 }
 
 function addDemoNotification(userId: string | undefined, notification: Pick<Notification, 'title' | 'message' | 'kind'>): void {
   if (!userId) return;
+  if (notification.kind === 'placement' && !canReceiveDemoPlacementNotifications(userId)) return;
   notificationsByUser[userId] = [{ id: crypto.randomUUID(), ...notification, isRead: false, createdAt: new Date().toISOString() }, ...demoInbox(userId)];
 }
 
@@ -326,22 +341,39 @@ const wait = <T>(value: T, delay = 240) => new Promise<T>((resolve) => setTimeou
 
 export const api = {
   demo: isDemo,
+  hostedAuth: usesHostedAdmissions,
 
   async login(email: string, password: string): Promise<{ user: User }> {
     if (!isDemo) return request('/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) });
     const user = demoUsers[email.toLowerCase()];
-    if (!user || demoPasswords[email.toLowerCase()] !== password) throw new Error('Check the username and password supplied by the admissions office.');
-    demoSession = user;
-    return wait({ user });
+    if (user && demoPasswords[email.toLowerCase()] === password) {
+      demoSession = user;
+      hostedStudentSession = false;
+      return wait({ user });
+    }
+    if (usesHostedAdmissions) {
+      const result = await request<{ user: User }>('/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) });
+      demoSession = result.user;
+      hostedStudentSession = true;
+      return result;
+    }
+    throw new Error('Check the username and password supplied by the admissions office.');
   },
 
   async logout(): Promise<void> {
-    if (!isDemo) await request('/auth/logout', { method: 'POST' });
+    if (!isDemo || hostedStudentSession) await request('/auth/logout', { method: 'POST' });
     demoSession = null;
+    hostedStudentSession = false;
   },
 
   async me(): Promise<{ user: User }> {
     if (!isDemo) return request('/auth/me');
+    if (usesHostedAdmissions) {
+      const result = await request<{ user: User }>('/auth/me');
+      demoSession = result.user;
+      hostedStudentSession = true;
+      return result;
+    }
     if (!demoSession) throw new Error('Not signed in');
     return wait({ user: demoSession }, 80);
   },
@@ -352,12 +384,12 @@ export const api = {
   },
 
   async getDashboard(): Promise<DashboardData> {
-    if (!isDemo) return request('/dashboard');
+    if (!isDemo || hostedStudentSession) return request('/dashboard');
     return wait({ admission, upcomingDrives: drives.slice(0, 3), recentOrders: orders.filter((order) => order.studentId === demoSession?.id).slice(0, 2), recentPrintJobs: printJobs.filter((job) => job.studentName === demoSession?.fullName).slice(0, 2), notifications: demoInbox().slice(0, 4) });
   },
 
   async getAdmission(): Promise<{ application: Admission | null }> {
-    if (!isDemo) return request('/admissions/me');
+    if (!isDemo || hostedStudentSession) return request('/admissions/me');
     return wait({ application: admission });
   },
 
@@ -369,10 +401,11 @@ export const api = {
 
   async getAdmissionIntake(): Promise<{ submissions: AdmissionSubmission[]; links: AdmissionFormLink[] }> {
     if (!isDemo || usesHostedAdmissions) {
-      let [submissions, links] = await Promise.all([
+      const [initialSubmissions, links] = await Promise.all([
         request<{ submissions: AdmissionSubmission[] }>('/admin/admission-submissions'),
         request<{ links: AdmissionFormLink[] }>('/admin/admission-links'),
       ]);
+      let submissions = initialSubmissions;
       if (usesHostedAdmissions && demoAdmissionSubmissions.length) {
         const registeredEmails = new Set(submissions.submissions.map((item) => item.email.toLowerCase()));
         const localOnly = demoAdmissionSubmissions.filter((item) => !registeredEmails.has(item.email.toLowerCase()));
@@ -508,6 +541,17 @@ export const api = {
     return wait({ status: input.status, credentials }, 350);
   },
 
+  async resetAdmissionCredentials(id: string): Promise<{ credentials: AdmissionCredentials }> {
+    if (!isDemo || usesHostedAdmissions) return request(`/admin/admission-submissions/${id}/reset-credentials`, { method: 'POST' });
+    const submission = demoAdmissionSubmissions.find((item) => item.id === id);
+    if (!submission || submission.status !== 'approved') throw new Error('Approve this application before creating student credentials.');
+    const user = demoUsers[submission.email.toLowerCase()];
+    if (!user) throw new Error('This demo student account is unavailable.');
+    const password = `Cc${crypto.randomUUID().replaceAll('-', '').slice(0, 16)}!7`;
+    demoPasswords[user.email.toLowerCase()] = password;
+    return wait({ credentials: { username: user.email, password, fullName: user.fullName, email: user.email } }, 300);
+  },
+
   async getPlacements(): Promise<{ drives: PlacementDrive[] }> {
     if (!isDemo) {
       const result = await request<{ drives: PlacementDriveResponse[] }>('/placements');
@@ -580,7 +624,7 @@ export const api = {
   },
 
   async getNotifications(): Promise<{ notifications: Notification[] }> {
-    if (!isDemo) return request('/notifications');
+    if (!isDemo || hostedStudentSession) return request('/notifications');
     return wait({ notifications: demoInbox() });
   },
 
@@ -610,7 +654,9 @@ export const api = {
     }
     const drive = drives.find((item) => item.id === driveId);
     if (!drive) throw new Error('Placement drive not found.');
-    const candidates = demoCandidateProfiles.map((candidate) => evaluateDemoCandidate(candidate, drive));
+    const candidates = demoCandidateProfiles
+      .filter((candidate) => candidate.semester >= MINIMUM_PLACEMENT_SEMESTER)
+      .map((candidate) => evaluateDemoCandidate(candidate, drive));
     return wait({
       drive,
       candidates,
@@ -639,7 +685,9 @@ export const api = {
     const drive = drives.find((item) => item.id === driveId);
     if (!drive) throw new Error('Placement drive not found.');
     const selected = new Set(input.studentIds);
-    const evaluated = demoCandidateProfiles.map((candidate) => evaluateDemoCandidate(candidate, drive));
+    const evaluated = demoCandidateProfiles
+      .filter((candidate) => candidate.semester >= MINIMUM_PLACEMENT_SEMESTER)
+      .map((candidate) => evaluateDemoCandidate(candidate, drive));
     const notified = demoNotifiedRecipients.get(driveId) || new Set<string>();
     const skipped: Array<{ studentId: string; reason: string }> = [];
     const sent: string[] = [];

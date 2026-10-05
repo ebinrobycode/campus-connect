@@ -35,3 +35,26 @@ export const admissionSubmissions = sqliteTable('admission_submissions', {
   index('idx_admission_submissions_submitted_at').on(table.submittedAt),
   index('idx_admission_submissions_status').on(table.status),
 ]);
+
+export const hostedStudents = sqliteTable('hosted_students', {
+  id: text('id').primaryKey(),
+  email: text('email').notNull(),
+  fullName: text('full_name').notNull(),
+  department: text('department').notNull(),
+  semester: integer('semester').notNull().default(1),
+  passwordSalt: text('password_salt').notNull(),
+  passwordHash: text('password_hash').notNull(),
+  createdAt: text('created_at').notNull(),
+}, (table) => [
+  uniqueIndex('idx_hosted_students_email').on(table.email),
+]);
+
+export const hostedStudentSessions = sqliteTable('hosted_student_sessions', {
+  tokenHash: text('token_hash').primaryKey(),
+  studentId: text('student_id').notNull().references(() => hostedStudents.id, { onDelete: 'cascade' }),
+  createdAt: text('created_at').notNull(),
+  expiresAt: text('expires_at').notNull(),
+}, (table) => [
+  index('idx_hosted_student_sessions_student').on(table.studentId),
+  index('idx_hosted_student_sessions_expires').on(table.expiresAt),
+]);

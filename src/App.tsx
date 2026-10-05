@@ -72,10 +72,10 @@ const storeStatusLabel = (value: string) => ({ pending_payment: 'New reservation
 function App() {
   const admissionToken = window.location.pathname.match(/^\/apply\/([^/]+)\/?$/)?.[1];
   const [user, setUser] = useState<User | null>(null);
-  const [loading, setLoading] = useState(!api.demo);
+  const [loading, setLoading] = useState(!api.demo || api.hostedAuth);
 
   useEffect(() => {
-    if (api.demo || admissionToken) return;
+    if ((api.demo && !api.hostedAuth) || admissionToken) return;
     api.me().then(({ user: currentUser }) => setUser(currentUser)).catch(() => undefined).finally(() => setLoading(false));
   }, [admissionToken]);
 

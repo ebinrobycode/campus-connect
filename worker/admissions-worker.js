@@ -1,5 +1,7 @@
 const STATIC_ASSETS = __CAMPUSCONNECT_STATIC_ASSETS__;
 const LEGACY_FORM_TOKEN_HASHES = new Set(['9cd5bac49d63d0d6429817914d9e3773cd50130b3a1122938bd00c49e0dc9ba3']);
+const SESSION_COOKIE = 'cc_hosted_session';
+const SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
 
 const COURSES = [
   { id: 'course-cse', code: 'BTECH-CSE', name: 'B.Tech Computer Science & Engineering', department: 'Computer Science & Engineering', durationYears: 4, annualFee: 85000, seats: 60, eligibility: 'Minimum 50% in Physics, Chemistry and Mathematics' },
@@ -7,9 +9,9 @@ const COURSES = [
   { id: 'course-me', code: 'BTECH-ME', name: 'B.Tech Mechanical Engineering', department: 'Mechanical Engineering', durationYears: 4, annualFee: 72000, seats: 60, eligibility: 'Minimum 50% in Physics, Chemistry and Mathematics' },
 ];
 
-const json = (value, status = 200) => new Response(JSON.stringify(value), {
+const json = (value, status = 200, headers = {}) => new Response(JSON.stringify(value), {
   status,
-  headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+  headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers },
 });
 
 const randomHex = (bytes = 32) => [...crypto.getRandomValues(new Uint8Array(bytes))]
@@ -19,6 +21,32 @@ const hashToken = async (token) => {
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
   return [...new Uint8Array(bytes)].map((value) => value.toString(16).padStart(2, '0')).join('');
 };
+
+const hexBytes = (value) => Uint8Array.from(value.match(/.{1,2}/g) || [], (byte) => Number.parseInt(byte, 16));
+
+const hashPassword = async (password, salt) => {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: hexBytes(salt), iterations: 120000 }, key, 256);
+  return [...new Uint8Array(bits)].map((value) => value.toString(16).padStart(2, '0')).join('');
+};
+
+const secureEqual = (left, right) => {
+  if (left.length !== right.length) return false;
+  let mismatch = 0;
+  for (let index = 0; index < left.length; index += 1) mismatch |= left.charCodeAt(index) ^ right.charCodeAt(index);
+  return mismatch === 0;
+};
+
+const cookieValue = (request, name) => {
+  const cookies = request.headers.get('cookie') || '';
+  for (const part of cookies.split(';')) {
+    const separator = part.indexOf('=');
+    if (separator > 0 && part.slice(0, separator).trim() === name) return decodeURIComponent(part.slice(separator + 1).trim());
+  }
+  return '';
+};
+
+const sessionCookie = (token, maxAge = SESSION_MAX_AGE_SECONDS) => `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAge}`;
 
 const clean = (value, max = 500) => String(value ?? '').trim().slice(0, max);
 
@@ -46,6 +74,99 @@ const submissionFromRow = (row) => ({
   submittedAt: row.submitted_at,
   approvedUserId: row.approved_user_id || undefined,
 });
+
+const studentFromRow = (row) => ({
+  id: row.id,
+  email: row.email,
+  fullName: row.full_name,
+  role: 'student',
+  department: row.department,
+  semester: Number(row.semester),
+  cgpa: 0,
+  activeBacklogs: 0,
+  skills: [],
+});
+
+const admissionFromRow = (row) => row ? ({
+  id: row.id,
+  studentId: row.approved_user_id,
+  studentName: row.full_name,
+  email: row.email,
+  courseId: row.course_code,
+  courseName: row.course_name,
+  courseCode: row.course_code,
+  status: row.status,
+  guardianName: row.guardian_name,
+  guardianPhone: row.guardian_phone,
+  address: row.address,
+  previousQualification: row.previous_qualification,
+  aggregatePercentage: Number(row.aggregate_percentage),
+  documents: parseDocuments(row.documents_json).map(({ name, verified }) => ({ name, verified: Boolean(verified) })),
+  reviewerNotes: row.reviewer_notes || undefined,
+  submittedAt: row.submitted_at,
+}) : null;
+
+async function authenticatedStudent(request, env) {
+  const token = cookieValue(request, SESSION_COOKIE);
+  if (!token) return null;
+  return env.DB.prepare(`SELECT student.* FROM hosted_student_sessions session
+    JOIN hosted_students student ON student.id = session.student_id
+    WHERE session.token_hash = ? AND session.expires_at > ? LIMIT 1`)
+    .bind(await hashToken(token), new Date().toISOString()).first();
+}
+
+async function provisionStudent(env, row, requestedId) {
+  const existing = await env.DB.prepare('SELECT id FROM hosted_students WHERE email = ? LIMIT 1').bind(row.email).first();
+  const studentId = existing?.id || requestedId || crypto.randomUUID();
+  const password = `Cc${randomHex(8)}!7`;
+  const salt = randomHex(16);
+  const passwordHash = await hashPassword(password, salt);
+  await env.DB.prepare(`INSERT INTO hosted_students
+    (id, email, full_name, department, semester, password_salt, password_hash, created_at)
+    VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+    ON CONFLICT(email) DO UPDATE SET
+      full_name = excluded.full_name,
+      department = excluded.department,
+      password_salt = excluded.password_salt,
+      password_hash = excluded.password_hash`)
+    .bind(studentId, row.email, row.full_name, row.department, salt, passwordHash, new Date().toISOString()).run();
+  return {
+    studentId,
+    credentials: { username: row.email, password, fullName: row.full_name, email: row.email },
+  };
+}
+
+async function login(request, env) {
+  const input = await request.json();
+  const email = clean(input.email, 200).toLowerCase();
+  const password = String(input.password || '');
+  const row = email ? await env.DB.prepare('SELECT * FROM hosted_students WHERE email = ? LIMIT 1').bind(email).first() : null;
+  if (!row || !password || !secureEqual(await hashPassword(password, row.password_salt), row.password_hash)) {
+    return json({ message: 'Check the username and temporary password supplied by the admissions office.' }, 401);
+  }
+  const token = randomHex(32);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + SESSION_MAX_AGE_SECONDS * 1000).toISOString();
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM hosted_student_sessions WHERE expires_at <= ?').bind(now.toISOString()),
+    env.DB.prepare(`INSERT INTO hosted_student_sessions (token_hash, student_id, created_at, expires_at)
+      VALUES (?, ?, ?, ?)`).bind(await hashToken(token), row.id, now.toISOString(), expiresAt),
+  ]);
+  return json({ user: studentFromRow(row) }, 200, { 'set-cookie': sessionCookie(token) });
+}
+
+async function logout(request, env) {
+  const token = cookieValue(request, SESSION_COOKIE);
+  if (token) await env.DB.prepare('DELETE FROM hosted_student_sessions WHERE token_hash = ?').bind(await hashToken(token)).run();
+  return json({ ok: true }, 200, { 'set-cookie': sessionCookie('', 0) });
+}
+
+async function studentAdmission(request, env) {
+  const student = await authenticatedStudent(request, env);
+  if (!student) return json({ message: 'Sign in to continue.' }, 401);
+  const admission = await env.DB.prepare('SELECT * FROM admission_submissions WHERE approved_user_id = ? LIMIT 1').bind(student.id).first();
+  return { student, admission };
+}
 
 async function activeLink(env, token) {
   if (!/^[0-9a-f]{64}$/i.test(token)) return null;
@@ -143,17 +264,29 @@ async function reviewSubmission(request, env, id) {
     return json({ message: 'Confirm you reviewed the applicant details and documents before approval.' }, 400);
   }
   const documents = parseDocuments(row.documents_json).map((item) => ({ ...item, verified: Boolean(input.documentsReviewed) }));
-  const approvedUserId = input.status === 'approved' ? crypto.randomUUID() : row.approved_user_id;
+  let credentials;
+  let approvedUserId = row.approved_user_id;
+  if (input.status === 'approved') {
+    const provisioned = await provisionStudent(env, row, crypto.randomUUID());
+    approvedUserId = provisioned.studentId;
+    credentials = provisioned.credentials;
+  }
   await env.DB.prepare(`UPDATE admission_submissions
     SET status = ?, reviewer_notes = ?, documents_json = ?, approved_user_id = ? WHERE id = ?`)
     .bind(input.status, clean(input.reviewerNotes, 2000), JSON.stringify(documents), approvedUserId || null, id).run();
-  const credentials = input.status === 'approved' ? {
-    username: row.email,
-    password: `Cc${randomHex(8)}!7`,
-    fullName: row.full_name,
-    email: row.email,
-  } : undefined;
   return json({ status: input.status, ...(credentials ? { credentials } : {}) });
+}
+
+async function resetStudentCredentials(env, id) {
+  const row = await env.DB.prepare('SELECT * FROM admission_submissions WHERE id = ? LIMIT 1').bind(id).first();
+  if (!row) return json({ message: 'Admission application not found.' }, 404);
+  if (row.status !== 'approved') return json({ message: 'Approve this application before creating student credentials.' }, 409);
+  const provisioned = await provisionStudent(env, row, row.approved_user_id || crypto.randomUUID());
+  if (row.approved_user_id !== provisioned.studentId) {
+    await env.DB.prepare('UPDATE admission_submissions SET approved_user_id = ? WHERE id = ?').bind(provisioned.studentId, id).run();
+  }
+  await env.DB.prepare('DELETE FROM hosted_student_sessions WHERE student_id = ?').bind(provisioned.studentId).run();
+  return json({ credentials: provisioned.credentials });
 }
 
 async function importAdmissions(request, env) {
@@ -209,6 +342,30 @@ export default {
       const url = new URL(request.url);
       const path = url.pathname;
       if (path === '/api/courses' && request.method === 'GET') return json({ courses: COURSES });
+      if (path === '/api/auth/login' && request.method === 'POST') return login(request, env);
+      if (path === '/api/auth/logout' && request.method === 'POST') return logout(request, env);
+      if (path === '/api/auth/me' && request.method === 'GET') {
+        const student = await authenticatedStudent(request, env);
+        return student ? json({ user: studentFromRow(student) }) : json({ message: 'Sign in to continue.' }, 401);
+      }
+      if (path === '/api/admissions/me' && request.method === 'GET') {
+        const result = await studentAdmission(request, env);
+        return result instanceof Response ? result : json({ application: admissionFromRow(result.admission) });
+      }
+      if (path === '/api/dashboard' && request.method === 'GET') {
+        const result = await studentAdmission(request, env);
+        return result instanceof Response ? result : json({
+          admission: admissionFromRow(result.admission),
+          upcomingDrives: [],
+          recentOrders: [],
+          recentPrintJobs: [],
+          notifications: [],
+        });
+      }
+      if (path === '/api/notifications' && request.method === 'GET') {
+        const student = await authenticatedStudent(request, env);
+        return student ? json({ notifications: [] }) : json({ message: 'Sign in to continue.' }, 401);
+      }
       if (path === '/api/admin/admission-links' && request.method === 'POST') return createLink(env);
       if (path === '/api/admin/admission-links' && request.method === 'GET') return listLinks(env);
       if (path === '/api/admin/admission-submissions' && request.method === 'GET') return listSubmissions(env);
@@ -223,6 +380,8 @@ export default {
       if (match && request.method === 'POST') return submitApplication(request, env, decodeURIComponent(match[1]));
       match = path.match(/^\/api\/admin\/admission-submissions\/([^/]+)$/);
       if (match && request.method === 'PATCH') return reviewSubmission(request, env, decodeURIComponent(match[1]));
+      match = path.match(/^\/api\/admin\/admission-submissions\/([^/]+)\/reset-credentials$/);
+      if (match && request.method === 'POST') return resetStudentCredentials(env, decodeURIComponent(match[1]));
       match = path.match(/^\/api\/admin\/admission-submissions\/([^/]+)\/documents\/(\d+)$/);
       if (match && request.method === 'GET') return openDocument(env, decodeURIComponent(match[1]), match[2]);
       if (path.startsWith('/api/')) return json({ message: 'Not found.' }, 404);

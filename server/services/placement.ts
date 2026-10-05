@@ -64,6 +64,12 @@ export type PlacementDriveInput = z.infer<typeof placementDriveInputSchema>;
 
 export type PlacementEligibilityType = 'standard' | 'skill_exception' | 'ineligible';
 
+export const MINIMUM_PLACEMENT_SEMESTER = 5;
+
+export function canReceivePlacementNotifications(semester: number | null | undefined): boolean {
+  return Number.isInteger(semester) && Number(semester) >= MINIMUM_PLACEMENT_SEMESTER;
+}
+
 export interface PlacementDriveCriteria {
   minimumCgpa: number;
   maximumBacklogs: number;

@@ -14,6 +14,7 @@ import { HttpError, notFound } from './middleware/errors.js';
 import { calculatePrintCost } from './services/pricing.js';
 import {
   evaluatePlacementEligibility,
+  MINIMUM_PLACEMENT_SEMESTER,
   placementDriveInputSchema,
   type PlacementCandidateProfile,
   type PlacementDriveCriteria,
@@ -378,8 +379,9 @@ async function getPlacementCandidates(driveId: string, client?: PoolClient) {
        FROM users u
        LEFT JOIN student_profiles s ON s.user_id = u.id
       WHERE u.role = 'student' AND u.is_active = TRUE
+        AND COALESCE(s.semester, 0) >= $2
       ORDER BY u.full_name, u.id`,
-    [driveId],
+    [driveId, MINIMUM_PLACEMENT_SEMESTER],
   );
 
   const candidates: PlacementCandidateMatch[] = candidateResult.rows.map((candidateRow) => {
@@ -608,16 +610,37 @@ router.get('/notifications', async (request: AuthenticatedRequest, response) => 
   const user = authRequest(request);
   const result = await pool.query(
     `SELECT id, title, message, kind, is_read AS "isRead", created_at AS "createdAt"
-       FROM notifications WHERE user_id = $1 OR audience_role = $2::user_role
+       FROM notifications
+      WHERE (user_id = $1 OR audience_role = $2::user_role)
+        AND (
+          $2::user_role <> 'student'
+          OR kind <> 'placement'
+          OR EXISTS (
+            SELECT 1 FROM student_profiles profile
+             WHERE profile.user_id = $1 AND profile.semester >= $3
+          )
+        )
       ORDER BY created_at DESC LIMIT 50`,
-    [user.id, user.role],
+    [user.id, user.role, MINIMUM_PLACEMENT_SEMESTER],
   );
   response.json({ notifications: result.rows });
 });
 
 router.patch('/notifications/:id/read', async (request: AuthenticatedRequest, response) => {
   const user = authRequest(request);
-  await pool.query('UPDATE notifications SET is_read = TRUE WHERE id = $1 AND (user_id = $2 OR audience_role = $3::user_role)', [routeId(request.params.id), user.id, user.role]);
+  await pool.query(
+    `UPDATE notifications SET is_read = TRUE
+      WHERE id = $1 AND (user_id = $2 OR audience_role = $3::user_role)
+        AND (
+          $3::user_role <> 'student'
+          OR kind <> 'placement'
+          OR EXISTS (
+            SELECT 1 FROM student_profiles profile
+             WHERE profile.user_id = $2 AND profile.semester >= $4
+          )
+        )`,
+    [routeId(request.params.id), user.id, user.role, MINIMUM_PLACEMENT_SEMESTER],
+  );
   response.status(204).send();
 });
 
@@ -948,7 +971,20 @@ router.get('/dashboard', requireRole('student'), async (request: AuthenticatedRe
     listDrives(user.id),
     listOrders(user.id),
     listPrintJobs(user.id),
-    pool.query(`SELECT id, title, message, kind, is_read AS "isRead", created_at AS "createdAt" FROM notifications WHERE user_id = $1 OR audience_role = 'student' ORDER BY created_at DESC LIMIT 10`, [user.id]),
+    pool.query(
+      `SELECT id, title, message, kind, is_read AS "isRead", created_at AS "createdAt"
+         FROM notifications
+        WHERE (user_id = $1 OR audience_role = 'student')
+          AND (
+            kind <> 'placement'
+            OR EXISTS (
+              SELECT 1 FROM student_profiles profile
+               WHERE profile.user_id = $1 AND profile.semester >= $2
+            )
+          )
+        ORDER BY created_at DESC LIMIT 10`,
+      [user.id, MINIMUM_PLACEMENT_SEMESTER],
+    ),
   ]);
   response.json({
     admission: admissions.find((item) => item.studentId === user.id) || null,

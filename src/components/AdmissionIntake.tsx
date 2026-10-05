@@ -172,6 +172,17 @@ export function AdmissionIntakeWorkspace() {
     finally { setBusy(false); }
   };
 
+  const resetCredentials = async (id: string) => {
+    setBusy(true); setMessage('');
+    try {
+      const result = await api.resetAdmissionCredentials(id);
+      setSelected(null);
+      setCredentials(result.credentials);
+      await load();
+    } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not create a new temporary password.'); }
+    finally { setBusy(false); }
+  };
+
   const copyText = async (value: string, success: string) => {
     try { await navigator.clipboard.writeText(value); setMessage(success); }
     catch { setMessage('Clipboard access is unavailable. Select and copy the text shown.'); }
@@ -195,12 +206,12 @@ export function AdmissionIntakeWorkspace() {
     {links.length > 0 && <details className="intake-links-list"><summary>Recent form links <span>{links.length}</span></summary><div>{links.slice(0, 5).map((link) => <div key={link.id}><Link2 size={14} /><span>Created {dateLabel(link.createdAt)}</span><small>{link.isActive && Date.parse(link.expiresAt) > Date.now() ? `Expires ${dateLabel(link.expiresAt)}` : 'Expired or inactive'}</small></div>)}</div></details>}
     <div className="intake-submissions-heading"><h3>Applications for review</h3><span>{loading ? 'Loading…' : `${submissions.length} records`}</span></div>
     {loading ? <div className="intake-loading"><LoaderCircle className="spin" /> Loading applications…</div> : <div className="intake-submissions-list">{submissions.length ? submissions.map((item) => <article key={item.id} className="intake-submission-row"><span className="intake-person-icon"><UserPlus size={17} /></span><div className="intake-submission-person"><strong>{item.fullName}</strong><small>{item.email} · DOB {item.dateOfBirth || 'not recorded'}</small></div><div className="intake-submission-course"><strong>{item.courseCode}</strong><small>{item.courseName} · {item.aggregatePercentage}%</small></div><span className={`intake-status ${item.status}`}>{item.status.replace('_', ' ')}</span><button className="secondary-button small" onClick={() => setSelected(item)}>{item.status === 'approved' ? 'View record' : 'Review'}</button></article>) : <div className="intake-empty"><FileText size={22} /><strong>No new applications yet</strong><span>Create a shareable link or import student rows to get started.</span></div>}</div>}
-    {selected && <AdmissionReviewDialog submission={selected} busy={busy} onClose={() => setSelected(null)} onSave={(status, notes, documentsReviewed) => updateReview(selected.id, status, notes, documentsReviewed)} onOpenDocument={(index) => { void api.openAdmissionDocument(selected.id, index).catch((error) => setMessage(error instanceof Error ? error.message : 'Could not open this PDF.')); }} />}
+    {selected && <AdmissionReviewDialog submission={selected} busy={busy} onClose={() => setSelected(null)} onSave={(status, notes, documentsReviewed) => updateReview(selected.id, status, notes, documentsReviewed)} onResetCredentials={() => resetCredentials(selected.id)} onOpenDocument={(index) => { void api.openAdmissionDocument(selected.id, index).catch((error) => setMessage(error instanceof Error ? error.message : 'Could not open this PDF.')); }} />}
     {credentials && <CredentialsDialog credentials={credentials} onClose={() => setCredentials(null)} onCopy={() => copyText(`CampusConnect student account\nUsername: ${credentials.username}\nTemporary password: ${credentials.password}\nSign in at ${window.location.origin}`, 'Credentials copied. Share them with the student through your official channel.')} />}
   </section>;
 }
 
-function AdmissionReviewDialog({ submission, busy, onClose, onSave, onOpenDocument }: { submission: AdmissionSubmission; busy: boolean; onClose: () => void; onSave: (status: 'under_review' | 'approved' | 'rejected', notes: string, documentsReviewed: boolean) => void; onOpenDocument: (index: number) => void }) {
+function AdmissionReviewDialog({ submission, busy, onClose, onSave, onResetCredentials, onOpenDocument }: { submission: AdmissionSubmission; busy: boolean; onClose: () => void; onSave: (status: 'under_review' | 'approved' | 'rejected', notes: string, documentsReviewed: boolean) => void; onResetCredentials: () => void; onOpenDocument: (index: number) => void }) {
   const [notes, setNotes] = useState(submission.reviewerNotes || '');
   const [documentsReviewed, setDocumentsReviewed] = useState(false);
   const isApproved = submission.status === 'approved';
@@ -210,7 +221,7 @@ function AdmissionReviewDialog({ submission, busy, onClose, onSave, onOpenDocume
       <div className="review-documents"><strong>Supporting documents</strong>{submission.documents.length ? submission.documents.map((document, index) => <button key={`${document.name}-${index}`} onClick={() => onOpenDocument(index)}><FileText size={16} /><span>{document.name}</span><ExternalLink size={14} /></button>) : <p>No PDF files were attached. Verify the records with the applicant before approval.</p>}</div>
       {!isApproved && <><label className="review-notes-field"><span>Reviewer notes</span><textarea value={notes} onChange={(event) => setNotes(event.target.value)} rows={3} maxLength={1000} placeholder="Record any review feedback for the student." /></label><label className="documents-reviewed-check"><input type="checkbox" checked={documentsReviewed} onChange={(event) => setDocumentsReviewed(event.target.checked)} /><span>I reviewed the student details and verified the required documents.</span></label></>}
     </div>
-    {!isApproved && <div className="dialog-footer review-actions"><button className="secondary-button" onClick={() => onSave('under_review', notes, documentsReviewed)} disabled={busy}>Keep under review</button><button className="danger-button" onClick={() => onSave('rejected', notes, documentsReviewed)} disabled={busy}>Reject</button><button className="primary-button" onClick={() => onSave('approved', notes, documentsReviewed)} disabled={busy || !documentsReviewed}>{busy ? <><LoaderCircle className="spin" size={15} /> Saving</> : <><Check size={15} /> Approve and create account</>}</button></div>}
+    {isApproved ? <div className="dialog-footer"><button className="secondary-button" onClick={onClose}>Close</button><button className="primary-button" onClick={onResetCredentials} disabled={busy}>{busy ? <><LoaderCircle className="spin" size={15} /> Creating…</> : <><ShieldCheck size={15} /> New temporary password</>}</button></div> : <div className="dialog-footer review-actions"><button className="secondary-button" onClick={() => onSave('under_review', notes, documentsReviewed)} disabled={busy}>Keep under review</button><button className="danger-button" onClick={() => onSave('rejected', notes, documentsReviewed)} disabled={busy}>Reject</button><button className="primary-button" onClick={() => onSave('approved', notes, documentsReviewed)} disabled={busy || !documentsReviewed}>{busy ? <><LoaderCircle className="spin" size={15} /> Saving</> : <><Check size={15} /> Approve and create account</>}</button></div>}
   </section></>;
 }
 

@@ -8,6 +8,13 @@
       "when": 1791121211916,
       "tag": "0000_grey_scarlet_spider",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1791176481446,
+      "tag": "0001_lean_morg",
+      "breakpoints": true
     }
   ]
 }
