@@ -383,6 +383,39 @@ export const api = {
     return wait({ user: demoSession }, 80);
   },
 
+  async updateProfile(input: { fullName: string; phone: string; address: string }): Promise<{ user: User }> {
+    if (!isDemo || hostedStudentSession) {
+      const result = await request<{ user: User }>('/profile', { method: 'PATCH', body: JSON.stringify(input) });
+      demoSession = result.user;
+      return result;
+    }
+    if (!demoSession || demoSession.role !== 'student') throw new Error('Sign in to continue.');
+    demoSession = { ...demoSession, ...input };
+    demoUsers[demoSession.email.toLowerCase()] = demoSession;
+    return wait({ user: demoSession });
+  },
+
+  async uploadProfilePhoto(photo: File): Promise<{ user: User }> {
+    if (!isDemo || hostedStudentSession) {
+      const form = new FormData();
+      form.append('photo', photo);
+      const result = await request<{ user: User }>('/profile/photo', { method: 'POST', body: form });
+      demoSession = result.user;
+      return result;
+    }
+    if (!demoSession || demoSession.role !== 'student') throw new Error('Sign in to continue.');
+    demoSession = { ...demoSession, profilePhotoUrl: URL.createObjectURL(photo) };
+    demoUsers[demoSession.email.toLowerCase()] = demoSession;
+    return wait({ user: demoSession });
+  },
+
+  async changePassword(input: { currentPassword: string; newPassword: string }): Promise<{ message: string }> {
+    if (!isDemo || hostedStudentSession) return request('/auth/change-password', { method: 'POST', body: JSON.stringify(input) });
+    if (!demoSession || demoPasswords[demoSession.email.toLowerCase()] !== input.currentPassword) throw new Error('Your current password is incorrect.');
+    demoPasswords[demoSession.email.toLowerCase()] = input.newPassword;
+    return wait({ message: 'Password changed successfully.' });
+  },
+
   async getCourses(): Promise<{ courses: Course[] }> {
     if (!isDemo) return request('/courses');
     return wait({ courses });

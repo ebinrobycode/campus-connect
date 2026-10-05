@@ -15,6 +15,13 @@
       "when": 1791176481446,
       "tag": "0001_lean_morg",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1791181793570,
+      "tag": "0002_student_profile_settings",
+      "breakpoints": true
     }
   ]
 }

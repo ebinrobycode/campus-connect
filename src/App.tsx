@@ -5,6 +5,7 @@ import {
   BookOpen,
   BriefcaseBusiness,
   Building2,
+  Camera,
   CalendarDays,
   Check,
   CheckCircle2,
@@ -17,6 +18,7 @@ import {
   IndianRupee,
   LayoutDashboard,
   LoaderCircle,
+  LockKeyhole,
   LogOut,
   Menu,
   MessageCircleQuestion,
@@ -31,6 +33,7 @@ import {
   Sparkles,
   Store,
   UploadCloud,
+  UserRound,
   UsersRound,
   X,
   type LucideIcon,
@@ -57,7 +60,7 @@ import type {
   User,
 } from './types';
 
-type PageKey = 'overview' | 'admission' | 'placements' | 'store' | 'print' | 'operations';
+type PageKey = 'overview' | 'admission' | 'profile' | 'placements' | 'store' | 'print' | 'operations';
 type Toast = { tone: 'success' | 'error'; message: string } | null;
 type StoreOrderActionStatus = Exclude<StoreOrderStatus, 'pending_payment'>;
 
@@ -82,7 +85,7 @@ function App() {
   if (admissionToken) return <AdmissionPublicApplication token={decodeURIComponent(admissionToken)} />;
   if (loading) return <FullScreenLoader label="Opening your campus workspace" />;
   if (!user) return <LoginPage onSignedIn={setUser} />;
-  return <Portal user={user} onSignedOut={() => setUser(null)} />;
+  return <Portal user={user} onUserChanged={setUser} onSignedOut={() => setUser(null)} />;
 }
 
 function LoginPage({ onSignedIn }: { onSignedIn: (user: User) => void }) {
@@ -224,7 +227,7 @@ function StoryPoint({ icon: Icon, title, copy }: { icon: LucideIcon; title: stri
   return <div className="story-point"><span><Icon size={20} /></span><div><strong>{title}</strong><p>{copy}</p></div></div>;
 }
 
-function Portal({ user, onSignedOut }: { user: User; onSignedOut: () => void }) {
+function Portal({ user, onUserChanged, onSignedOut }: { user: User; onUserChanged: (user: User) => void; onSignedOut: () => void }) {
   const isStudent = user.role === 'student';
   const placementAvailable = isStudent && (user.semester ?? 0) >= 5;
   const [page, setPage] = useState<PageKey>(isStudent ? 'overview' : 'operations');
@@ -270,6 +273,7 @@ function Portal({ user, onSignedOut }: { user: User; onSignedOut: () => void }) 
             <>
               <NavItem icon={LayoutDashboard} label="Overview" active={page === 'overview'} onClick={() => navigate('overview')} />
               <NavItem icon={FileCheck2} label="Admission" active={page === 'admission'} onClick={() => navigate('admission')} />
+              <NavItem icon={UserRound} label="My profile" active={page === 'profile'} onClick={() => navigate('profile')} />
               {placementAvailable && <NavItem icon={BriefcaseBusiness} label="Placements" active={page === 'placements'} onClick={() => navigate('placements')} />}
               <NavItem icon={Store} label="Campus store" active={page === 'store'} onClick={() => navigate('store')} />
               <NavItem icon={Printer} label="Print center" active={page === 'print'} onClick={() => navigate('print')} />
@@ -284,7 +288,7 @@ function Portal({ user, onSignedOut }: { user: User; onSignedOut: () => void }) 
           <ChevronRight size={15} />
         </button>
         <button className="sidebar-user" onClick={signOut}>
-          <Avatar name={user.fullName} />
+          <Avatar name={user.fullName} imageUrl={user.profilePhotoUrl} />
           <span><strong>{user.fullName}</strong><small>{roleLabel[user.role]}</small></span>
           <LogOut size={17} />
         </button>
@@ -302,13 +306,14 @@ function Portal({ user, onSignedOut }: { user: User; onSignedOut: () => void }) 
             <button className="icon-button notification-button" onClick={() => setNotificationsOpen(true)} aria-label={`${unread} unread notifications`}>
               <Bell size={20} />{unread > 0 && <b>{unread}</b>}
             </button>
-            <Avatar name={user.fullName} compact />
+            <Avatar name={user.fullName} imageUrl={user.profilePhotoUrl} compact />
           </div>
         </header>
 
         <main className="page-content">
           {isStudent && page === 'overview' && <StudentOverview user={user} onNavigate={navigate} />}
           {isStudent && page === 'admission' && <AdmissionPage notify={notify} />}
+          {isStudent && page === 'profile' && <ProfilePage user={user} notify={notify} onUserChanged={onUserChanged} />}
           {placementAvailable && page === 'placements' && <PlacementsPage user={user} notify={notify} />}
           {isStudent && page === 'store' && <StorePage notify={notify} />}
           {isStudent && page === 'print' && <PrintPage notify={notify} />}
@@ -321,6 +326,101 @@ function Portal({ user, onSignedOut }: { user: User; onSignedOut: () => void }) 
       {toast && <div className={`toast ${toast.tone}`} role="status">{toast.tone === 'success' ? <Check size={18} /> : <X size={18} />}{toast.message}</div>}
     </div>
   );
+}
+
+function ProfilePage({ user, notify, onUserChanged }: { user: User; notify: (message: string, tone?: 'success' | 'error') => void; onUserChanged: (user: User) => void }) {
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const [passwordBusy, setPasswordBusy] = useState(false);
+
+  const saveProfile = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setProfileBusy(true);
+    const form = new FormData(event.currentTarget);
+    try {
+      const result = await api.updateProfile({
+        fullName: String(form.get('fullName') || ''),
+        phone: String(form.get('phone') || ''),
+        address: String(form.get('address') || ''),
+      });
+      onUserChanged(result.user);
+      notify('Profile details saved.');
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Could not save your profile.', 'error');
+    } finally { setProfileBusy(false); }
+  };
+
+  const uploadPhoto = async (file?: File) => {
+    if (!file) return;
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) return notify('Use a JPG, PNG, or WebP image.', 'error');
+    if (file.size > 5 * 1024 * 1024) return notify('Profile photos must be 5 MB or smaller.', 'error');
+    setPhotoBusy(true);
+    try {
+      const result = await api.uploadProfilePhoto(file);
+      onUserChanged(result.user);
+      notify('Profile photo updated.');
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Could not update your photo.', 'error');
+    } finally { setPhotoBusy(false); }
+  };
+
+  const changePassword = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const formElement = event.currentTarget;
+    const form = new FormData(formElement);
+    const newPassword = String(form.get('newPassword') || '');
+    if (newPassword !== String(form.get('confirmPassword') || '')) return notify('The new passwords do not match.', 'error');
+    setPasswordBusy(true);
+    try {
+      const result = await api.changePassword({ currentPassword: String(form.get('currentPassword') || ''), newPassword });
+      formElement.reset();
+      notify(result.message);
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Could not change your password.', 'error');
+    } finally { setPasswordBusy(false); }
+  };
+
+  return <>
+    <PageHeader eyebrow="Student account" title="Your profile" description="Keep your contact details, profile photo, and password up to date." />
+    <div className="profile-layout">
+      <aside className="panel profile-card">
+        <div className="profile-photo-wrap"><Avatar name={user.fullName} imageUrl={user.profilePhotoUrl} large /></div>
+        <h2>{user.fullName}</h2>
+        <p>{user.email}</p>
+        <span className="profile-semester">Semester {user.semester || 1}</span>
+        <label className={`secondary-button profile-photo-button ${photoBusy ? 'disabled' : ''}`}>
+          {photoBusy ? <LoaderCircle className="spin" size={17} /> : <Camera size={17} />}
+          {photoBusy ? 'Uploading photo' : 'Change profile photo'}
+          <input className="sr-only" type="file" accept="image/jpeg,image/png,image/webp" disabled={photoBusy} onChange={(event) => { void uploadPhoto(event.target.files?.[0]); event.target.value = ''; }} />
+        </label>
+        <small>JPG, PNG, or WebP · maximum 5 MB</small>
+      </aside>
+
+      <div className="profile-settings">
+        <section className="panel profile-section">
+          <PanelHeader title="Personal details" action="Student-editable" />
+          <form className="profile-form" onSubmit={saveProfile}>
+            <label><span>Full name</span><input name="fullName" defaultValue={user.fullName} minLength={2} maxLength={200} required /></label>
+            <label><span>Phone number</span><input name="phone" type="tel" defaultValue={user.phone || ''} pattern="[+()\- 0-9]{7,50}" required /></label>
+            <label className="profile-full"><span>Current address</span><textarea name="address" defaultValue={user.address || ''} minLength={5} maxLength={1000} rows={4} required /></label>
+            <div className="profile-readonly"><div><small>Email address</small><strong>{user.email}</strong></div><div><small>Department</small><strong>{user.department || 'Not assigned'}</strong></div></div>
+            <div className="profile-form-actions"><button className="primary-button" disabled={profileBusy}>{profileBusy ? <><LoaderCircle className="spin" size={16} /> Saving</> : 'Save profile'}</button></div>
+          </form>
+        </section>
+
+        <section className="panel profile-section">
+          <PanelHeader title="Change password" action="Security" />
+          <form className="profile-form password-change-form" onSubmit={changePassword}>
+            <div className="password-guidance"><LockKeyhole size={19} /><span><strong>Use a strong password</strong><small>At least 12 characters with uppercase, lowercase, number, and symbol.</small></span></div>
+            <label><span>Current password</span><input name="currentPassword" type="password" autoComplete="current-password" required /></label>
+            <label><span>New password</span><input name="newPassword" type="password" autoComplete="new-password" minLength={12} required /></label>
+            <label><span>Confirm new password</span><input name="confirmPassword" type="password" autoComplete="new-password" minLength={12} required /></label>
+            <div className="profile-form-actions"><button className="primary-button" disabled={passwordBusy}>{passwordBusy ? <><LoaderCircle className="spin" size={16} /> Changing</> : 'Change password'}</button></div>
+          </form>
+        </section>
+      </div>
+    </div>
+  </>;
 }
 
 function NavItem({ icon: Icon, label, active, onClick }: { icon: LucideIcon; label: string; active: boolean; onClick: () => void }) {
@@ -997,8 +1097,8 @@ function StatusPill({ value }: { value: string }) {
   return <span className={`status-pill ${positive ? 'positive' : warning ? 'warning' : 'neutral'}`}><i />{storeStatusLabel(value)}</span>;
 }
 
-function Avatar({ name, compact = false }: { name: string; compact?: boolean }) {
-  return <span className={`avatar ${compact ? 'compact' : ''}`} aria-hidden="true">{initials(name)}</span>;
+function Avatar({ name, imageUrl, compact = false, large = false }: { name: string; imageUrl?: string; compact?: boolean; large?: boolean }) {
+  return <span className={`avatar ${compact ? 'compact' : ''} ${large ? 'large' : ''}`} aria-hidden="true"><span>{initials(name)}</span>{imageUrl && <img src={imageUrl} alt="" onError={(event) => { event.currentTarget.style.display = 'none'; }} />}</span>;
 }
 
 function BrandMark() {

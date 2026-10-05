@@ -8,6 +8,9 @@ export interface User {
   admissionNumber?: string;
   department?: string;
   semester?: number;
+  phone?: string;
+  address?: string;
+  profilePhotoUrl?: string;
   cgpa?: number;
   activeBacklogs?: number;
   skills?: string[];

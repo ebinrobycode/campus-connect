@@ -90,6 +90,9 @@ const studentFromRow = (row) => ({
   role: 'student',
   department: row.department,
   semester: Number(row.semester),
+  phone: row.phone || '',
+  address: row.address || '',
+  profilePhotoUrl: row.profile_photo_key ? `/api/profile/photo?v=${encodeURIComponent(row.profile_photo_updated_at || '')}` : undefined,
   cgpa: 0,
   activeBacklogs: 0,
   skills: [],
@@ -130,14 +133,16 @@ async function provisionStudent(env, row, requestedId) {
   const salt = randomHex(16);
   const passwordHash = await hashPassword(password, salt);
   await env.DB.prepare(`INSERT INTO hosted_students
-    (id, email, full_name, department, semester, password_salt, password_hash, created_at)
-    VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+    (id, email, full_name, phone, address, department, semester, password_salt, password_hash, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
     ON CONFLICT(email) DO UPDATE SET
       full_name = excluded.full_name,
+      phone = excluded.phone,
+      address = excluded.address,
       department = excluded.department,
       password_salt = excluded.password_salt,
       password_hash = excluded.password_hash`)
-    .bind(studentId, row.email, row.full_name, row.department, salt, passwordHash, new Date().toISOString()).run();
+    .bind(studentId, row.email, row.full_name, row.phone || '', row.address || '', row.department, salt, passwordHash, new Date().toISOString()).run();
   return {
     studentId,
     credentials: { username: row.email, password, fullName: row.full_name, email: row.email },
@@ -190,18 +195,108 @@ async function resetPassword(request, env) {
   const passwordHash = await hashPassword(newPassword, salt);
   await env.DB.batch([
     env.DB.prepare(`INSERT INTO hosted_students
-      (id, email, full_name, department, semester, password_salt, password_hash, created_at)
-      VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+      (id, email, full_name, phone, address, department, semester, password_salt, password_hash, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
       ON CONFLICT(email) DO UPDATE SET
         full_name = excluded.full_name,
+        phone = excluded.phone,
+        address = excluded.address,
         department = excluded.department,
         password_salt = excluded.password_salt,
         password_hash = excluded.password_hash`)
-      .bind(studentId, email, admission.full_name, admission.department, salt, passwordHash, new Date().toISOString()),
+      .bind(studentId, email, admission.full_name, admission.phone || '', admission.address || '', admission.department, salt, passwordHash, new Date().toISOString()),
     env.DB.prepare('UPDATE admission_submissions SET approved_user_id = ? WHERE id = ?').bind(studentId, admission.id),
     env.DB.prepare('DELETE FROM hosted_student_sessions WHERE student_id = ?').bind(studentId),
   ]);
   return json({ message: 'Password reset. You can now sign in with your new password.' });
+}
+
+async function updateStudentProfile(request, env) {
+  const student = await authenticatedStudent(request, env);
+  if (!student) return json({ message: 'Sign in to continue.' }, 401);
+  const input = await request.json();
+  const fullName = clean(input.fullName, 200);
+  const phone = clean(input.phone, 50);
+  const address = clean(input.address, 1000);
+  if (fullName.length < 2) return json({ message: 'Enter your full name.' }, 400);
+  if (!/^[+()\-\s0-9]{7,50}$/.test(phone)) return json({ message: 'Enter a valid phone number.' }, 400);
+  if (address.length < 5) return json({ message: 'Enter your current address.' }, 400);
+  await env.DB.batch([
+    env.DB.prepare('UPDATE hosted_students SET full_name = ?, phone = ?, address = ? WHERE id = ?')
+      .bind(fullName, phone, address, student.id),
+    env.DB.prepare('UPDATE admission_submissions SET full_name = ?, phone = ?, address = ? WHERE approved_user_id = ?')
+      .bind(fullName, phone, address, student.id),
+  ]);
+  const updated = await env.DB.prepare('SELECT * FROM hosted_students WHERE id = ? LIMIT 1').bind(student.id).first();
+  return json({ user: studentFromRow(updated) });
+}
+
+async function changeStudentPassword(request, env) {
+  const student = await authenticatedStudent(request, env);
+  if (!student) return json({ message: 'Sign in to continue.' }, 401);
+  const input = await request.json();
+  const currentPassword = String(input.currentPassword || '');
+  const newPassword = String(input.newPassword || '');
+  if (!currentPassword || !secureEqual(await hashPassword(currentPassword, student.password_salt), student.password_hash)) {
+    return json({ message: 'Your current password is incorrect.' }, 400);
+  }
+  if (!validPassword(newPassword)) {
+    return json({ message: 'Use 12 or more characters with uppercase, lowercase, a number, and a symbol.' }, 400);
+  }
+  if (secureEqual(await hashPassword(newPassword, student.password_salt), student.password_hash)) {
+    return json({ message: 'Choose a password different from your current password.' }, 400);
+  }
+  const salt = randomHex(16);
+  const passwordHash = await hashPassword(newPassword, salt);
+  const currentTokenHash = await hashToken(cookieValue(request, SESSION_COOKIE));
+  await env.DB.batch([
+    env.DB.prepare('UPDATE hosted_students SET password_salt = ?, password_hash = ? WHERE id = ?')
+      .bind(salt, passwordHash, student.id),
+    env.DB.prepare('DELETE FROM hosted_student_sessions WHERE student_id = ? AND token_hash <> ?')
+      .bind(student.id, currentTokenHash),
+  ]);
+  return json({ message: 'Password changed successfully.' });
+}
+
+async function uploadProfilePhoto(request, env) {
+  const student = await authenticatedStudent(request, env);
+  if (!student) return json({ message: 'Sign in to continue.' }, 401);
+  const form = await request.formData();
+  const photo = form.get('photo');
+  const allowedTypes = new Map([
+    ['image/jpeg', 'jpg'],
+    ['image/png', 'png'],
+    ['image/webp', 'webp'],
+  ]);
+  if (!photo || typeof photo.arrayBuffer !== 'function') return json({ message: 'Choose a profile photo.' }, 400);
+  if (!allowedTypes.has(photo.type)) return json({ message: 'Use a JPG, PNG, or WebP image.' }, 400);
+  if (photo.size < 1 || photo.size > 5 * 1024 * 1024) return json({ message: 'Profile photos must be 5 MB or smaller.' }, 400);
+  const key = `student-profiles/${student.id}/${randomHex(12)}.${allowedTypes.get(photo.type)}`;
+  await env.BUCKET.put(key, await photo.arrayBuffer(), {
+    httpMetadata: { contentType: photo.type },
+    customMetadata: { studentId: student.id },
+  });
+  const updatedAt = new Date().toISOString();
+  await env.DB.prepare(`UPDATE hosted_students
+    SET profile_photo_key = ?, profile_photo_content_type = ?, profile_photo_updated_at = ? WHERE id = ?`)
+    .bind(key, photo.type, updatedAt, student.id).run();
+  if (student.profile_photo_key && student.profile_photo_key !== key) {
+    await env.BUCKET.delete(student.profile_photo_key).catch(() => undefined);
+  }
+  const updated = await env.DB.prepare('SELECT * FROM hosted_students WHERE id = ? LIMIT 1').bind(student.id).first();
+  return json({ user: studentFromRow(updated) });
+}
+
+async function profilePhoto(request, env) {
+  const student = await authenticatedStudent(request, env);
+  if (!student) return new Response('Sign in to continue.', { status: 401 });
+  if (!student.profile_photo_key) return new Response('Profile photo not found.', { status: 404 });
+  const object = await env.BUCKET.get(student.profile_photo_key);
+  if (!object) return new Response('Profile photo not found.', { status: 404 });
+  return new Response(object.body, { headers: {
+    'content-type': student.profile_photo_content_type || object.httpMetadata?.contentType || 'image/jpeg',
+    'cache-control': 'private, no-store',
+  } });
 }
 
 async function studentAdmission(request, env) {
@@ -388,6 +483,7 @@ export default {
       if (path === '/api/auth/login' && request.method === 'POST') return login(request, env);
       if (path === '/api/auth/logout' && request.method === 'POST') return logout(request, env);
       if (path === '/api/auth/reset-password' && request.method === 'POST') return resetPassword(request, env);
+      if (path === '/api/auth/change-password' && request.method === 'POST') return changeStudentPassword(request, env);
       if (path === '/api/auth/me' && request.method === 'GET') {
         const student = await authenticatedStudent(request, env);
         return student ? json({ user: studentFromRow(student) }) : json({ message: 'Sign in to continue.' }, 401);
@@ -396,6 +492,9 @@ export default {
         const result = await studentAdmission(request, env);
         return result instanceof Response ? result : json({ application: admissionFromRow(result.admission) });
       }
+      if (path === '/api/profile' && request.method === 'PATCH') return updateStudentProfile(request, env);
+      if (path === '/api/profile/photo' && request.method === 'POST') return uploadProfilePhoto(request, env);
+      if (path === '/api/profile/photo' && request.method === 'GET') return profilePhoto(request, env);
       if (path === '/api/dashboard' && request.method === 'GET') {
         const result = await studentAdmission(request, env);
         return result instanceof Response ? result : json({

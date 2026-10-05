@@ -8,4 +8,5 @@ coverage/
 .DS_Store
 .vite/
 tmp/
+campusconnect-site-*.tar.gz
 
