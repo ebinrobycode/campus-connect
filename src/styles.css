@@ -73,6 +73,12 @@ input:focus, select:focus, textarea:focus { border-color: #3a8d71; box-shadow: 0
 .light-button { min-height: 42px; padding: 10px 15px; background: white; color: var(--green-dark); }
 .login-button { margin-top: 4px; width: 100%; height: 48px; }
 .form-error { border-radius: 10px; padding: 11px 13px; color: #9d2c2c; background: #fff0ef; font-size: 12px; }
+.form-success { border-radius: 10px; padding: 11px 13px; color: #216248; background: #eaf7f0; font-size: 12px; }
+.login-text-button { justify-self: center; border: 0; padding: 4px 8px; color: #256b53; background: transparent; font-size: 12px; font-weight: 800; }
+.login-text-button:hover { color: #104d3a; text-decoration: underline; }
+.reset-password-heading { display: grid; gap: 4px; padding: 12px 14px; border: 1px solid #dce7e1; border-radius: 11px; background: #f6faf8; }
+.reset-password-heading strong { color: #244d3e; font-size: 14px; }
+.reset-password-heading small, .reset-password-form label small { color: var(--muted); font-size: 11px; line-height: 1.45; }
 .demo-accounts { margin-top: 30px; padding-top: 23px; border-top: 1px solid var(--line); }
 .demo-heading { display: flex; justify-content: space-between; gap: 12px; color: var(--muted); font-size: 10.5px; text-transform: uppercase; letter-spacing: .9px; font-weight: 800; }
 .demo-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin-top: 12px; }
@@ -145,6 +151,7 @@ input:focus, select:focus, textarea:focus { border-color: #3a8d71; box-shadow: 0
 .metric-copy > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 9.5px; }
 .metric-arrow { flex: 0 0 auto; margin-left: auto; color: #aab7b1; }
 .dashboard-columns { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(310px, .75fr); gap: 17px; }
+.dashboard-wide-panel { grid-column: 1 / -1; }
 .panel { border: 1px solid #e2e8e4; border-radius: var(--radius); background: white; box-shadow: 0 4px 16px rgba(29,57,47,.03); }
 .panel-header { min-height: 57px; display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 0 20px; border-bottom: 1px solid #edf0ee; }
 .panel-header h2 { margin: 0; font-size: 14px; letter-spacing: -.25px; }

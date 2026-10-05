@@ -52,7 +52,9 @@ const greetingFor = (user: User) => {
 
   switch (user.role) {
     case 'student':
-      return `Hi, ${firstName}! I can help with admissions, placements, store orders, and printing. What would you like to know?`;
+      return (user.semester ?? 0) >= 5
+        ? `Hi, ${firstName}! I can help with admissions, placements, store orders, and printing. What would you like to know?`
+        : `Hi, ${firstName}! I can help with admissions, store orders, and printing. Placement services begin in semester 5.`;
     case 'admission_admin':
       return `Hi, ${firstName}! I can guide you through admission reviews, document checks, and application updates.`;
     case 'placement_officer':
@@ -66,12 +68,13 @@ const greetingFor = (user: User) => {
 
 const includesAny = (value: string, terms: string[]) => terms.some((term) => value.includes(term));
 
-const studentReply = (question: string) => {
+const studentReply = (question: string, semester = 0) => {
   if (includesAny(question, ['admission', 'application', 'document', 'guardian', 'qualification', 'fee'])) {
     return 'Open Admission to view your application status, course details, document checks, and reviewer notes. Complete any missing fields before submitting changes.';
   }
 
   if (includesAny(question, ['placement', 'drive', 'job', 'company', 'eligible', 'eligibility', 'cgpa', 'backlog', 'skill', 'apply'])) {
+    if (semester < 5) return 'Placement services and notifications become available from semester 5. They will not appear in your portal before then.';
     return 'Open Placements to see matched drives. Eligibility uses your department, CGPA, active backlogs, and skills; eligible drives show an Apply action before the deadline.';
   }
 
@@ -87,7 +90,9 @@ const studentReply = (question: string) => {
     return 'Administrative actions are available only to authorised campus staff. Contact the relevant office if you need a record changed.';
   }
 
-  return 'I can help with your admission, placement eligibility and applications, store reservations, or print jobs. Try one of the suggested questions below.';
+  return semester >= 5
+    ? 'I can help with your admission, placement eligibility and applications, store reservations, or print jobs. Try one of the suggested questions below.'
+    : 'I can help with your admission, store reservations, or print jobs. Placement services begin in semester 5.';
 };
 
 const staffReply = (question: string, role: UserRole) => {
@@ -146,17 +151,20 @@ const staffReply = (question: string, role: UserRole) => {
   return 'I can explain the workflows available in your Operations workspace. Ask about admissions, placement drives and eligibility, store reservations and inventory, or printing.';
 };
 
-const replyFor = (question: string, role: UserRole) => {
+const replyFor = (question: string, user: User) => {
   const normalized = question.toLocaleLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
 
   if (includesAny(normalized, ['hello', 'hi ', 'hey', 'good morning', 'good afternoon']) || normalized === 'hi') {
     return 'Hello! Choose a suggested question or tell me which CampusConnect service you need help with.';
   }
 
-  return role === 'student' ? studentReply(normalized) : staffReply(normalized, role);
+  return user.role === 'student' ? studentReply(normalized, user.semester) : staffReply(normalized, user.role);
 };
 
 export function HelpChat({ user, onClose }: HelpChatProps) {
+  const suggestedQuestions = user.role === 'student' && (user.semester ?? 0) < 5
+    ? quickQuestions.student.filter((question) => !question.toLowerCase().includes('placement'))
+    : quickQuestions[user.role];
   const [messages, setMessages] = useState<ChatMessage[]>([
     { id: 0, author: 'assistant', text: greetingFor(user) },
   ]);
@@ -212,7 +220,7 @@ export function HelpChat({ user, onClose }: HelpChatProps) {
     const assistantMessage: ChatMessage = {
       id: nextMessageId.current++,
       author: 'assistant',
-      text: replyFor(cleanQuestion, user.role),
+      text: replyFor(cleanQuestion, user),
     };
 
     setMessages((current) => [...current, userMessage, assistantMessage]);
@@ -262,7 +270,7 @@ export function HelpChat({ user, onClose }: HelpChatProps) {
         <div className="help-chat__suggestions" aria-label="Suggested questions">
           <span>Popular questions</span>
           <div>
-            {quickQuestions[user.role].map((question) => (
+            {suggestedQuestions.map((question) => (
               <button type="button" key={question} onClick={() => ask(question)}>{question}</button>
             ))}
           </div>

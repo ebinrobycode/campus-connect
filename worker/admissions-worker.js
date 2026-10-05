@@ -37,6 +37,14 @@ const secureEqual = (left, right) => {
   return mismatch === 0;
 };
 
+const validPassword = (value) => typeof value === 'string'
+  && value.length >= 12
+  && value.length <= 128
+  && /[a-z]/.test(value)
+  && /[A-Z]/.test(value)
+  && /\d/.test(value)
+  && /[^A-Za-z0-9]/.test(value);
+
 const cookieValue = (request, name) => {
   const cookies = request.headers.get('cookie') || '';
   for (const part of cookies.split(';')) {
@@ -159,6 +167,41 @@ async function logout(request, env) {
   const token = cookieValue(request, SESSION_COOKIE);
   if (token) await env.DB.prepare('DELETE FROM hosted_student_sessions WHERE token_hash = ?').bind(await hashToken(token)).run();
   return json({ ok: true }, 200, { 'set-cookie': sessionCookie('', 0) });
+}
+
+async function resetPassword(request, env) {
+  const input = await request.json();
+  const email = clean(input.email, 200).toLowerCase();
+  const dateOfBirth = clean(input.dateOfBirth, 20);
+  const phone = clean(input.phone, 50);
+  const newPassword = String(input.newPassword || '');
+  if (!email || !dateOfBirth || !phone) return json({ message: 'Enter the email, date of birth, and phone number used in your application.' }, 400);
+  if (!validPassword(newPassword)) {
+    return json({ message: 'Use 12 or more characters with uppercase, lowercase, a number, and a symbol.' }, 400);
+  }
+  const admission = await env.DB.prepare(`SELECT * FROM admission_submissions
+    WHERE email = ? AND date_of_birth = ? AND phone = ? AND status = 'approved' LIMIT 1`)
+    .bind(email, dateOfBirth, phone).first();
+  if (!admission) return json({ message: 'We could not match an approved student account with those details.' }, 404);
+
+  const existing = await env.DB.prepare('SELECT id FROM hosted_students WHERE email = ? LIMIT 1').bind(email).first();
+  const studentId = existing?.id || admission.approved_user_id || crypto.randomUUID();
+  const salt = randomHex(16);
+  const passwordHash = await hashPassword(newPassword, salt);
+  await env.DB.batch([
+    env.DB.prepare(`INSERT INTO hosted_students
+      (id, email, full_name, department, semester, password_salt, password_hash, created_at)
+      VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+      ON CONFLICT(email) DO UPDATE SET
+        full_name = excluded.full_name,
+        department = excluded.department,
+        password_salt = excluded.password_salt,
+        password_hash = excluded.password_hash`)
+      .bind(studentId, email, admission.full_name, admission.department, salt, passwordHash, new Date().toISOString()),
+    env.DB.prepare('UPDATE admission_submissions SET approved_user_id = ? WHERE id = ?').bind(studentId, admission.id),
+    env.DB.prepare('DELETE FROM hosted_student_sessions WHERE student_id = ?').bind(studentId),
+  ]);
+  return json({ message: 'Password reset. You can now sign in with your new password.' });
 }
 
 async function studentAdmission(request, env) {
@@ -344,6 +387,7 @@ export default {
       if (path === '/api/courses' && request.method === 'GET') return json({ courses: COURSES });
       if (path === '/api/auth/login' && request.method === 'POST') return login(request, env);
       if (path === '/api/auth/logout' && request.method === 'POST') return logout(request, env);
+      if (path === '/api/auth/reset-password' && request.method === 'POST') return resetPassword(request, env);
       if (path === '/api/auth/me' && request.method === 'GET') {
         const student = await authenticatedStudent(request, env);
         return student ? json({ user: studentFromRow(student) }) : json({ message: 'Sign in to continue.' }, 401);

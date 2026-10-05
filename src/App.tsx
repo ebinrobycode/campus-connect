@@ -88,6 +88,8 @@ function App() {
 function LoginPage({ onSignedIn }: { onSignedIn: (user: User) => void }) {
   const [email, setEmail] = useState('student@campusconnect.edu');
   const [password, setPassword] = useState('Campus@123');
+  const [resetMode, setResetMode] = useState(false);
+  const [resetMessage, setResetMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -109,6 +111,36 @@ function LoginPage({ onSignedIn }: { onSignedIn: (user: User) => void }) {
     setEmail(accountEmail);
     setPassword('Campus@123');
     setError('');
+  };
+
+  const submitReset = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    setResetMessage('');
+    const form = new FormData(event.currentTarget);
+    const newPassword = String(form.get('newPassword') || '');
+    if (newPassword !== String(form.get('confirmPassword') || '')) {
+      setError('The new passwords do not match.');
+      setBusy(false);
+      return;
+    }
+    try {
+      const result = await api.resetPassword({
+        email: String(form.get('email') || ''),
+        dateOfBirth: String(form.get('dateOfBirth') || ''),
+        phone: String(form.get('phone') || ''),
+        newPassword,
+      });
+      setEmail(String(form.get('email') || ''));
+      setPassword('');
+      setResetMessage(result.message);
+      setResetMode(false);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Unable to reset the password.');
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -139,7 +171,17 @@ function LoginPage({ onSignedIn }: { onSignedIn: (user: User) => void }) {
           <h2>Sign in to your portal</h2>
           <p className="muted">Use your institutional account to continue.</p>
 
-          <form onSubmit={submit} className="login-form">
+          {resetMode ? <form onSubmit={submitReset} className="login-form reset-password-form">
+            <div className="reset-password-heading"><strong>Reset student password</strong><small>Use the same details provided in the approved application.</small></div>
+            <label><span>Registered email</span><input name="email" type="email" defaultValue={email.includes('@campusconnect.edu') ? '' : email} autoComplete="email" required /></label>
+            <label><span>Date of birth</span><input name="dateOfBirth" type="date" max={new Date().toISOString().slice(0, 10)} required /></label>
+            <label><span>Registered phone number</span><input name="phone" type="tel" autoComplete="tel" required /></label>
+            <label><span>New password</span><input name="newPassword" type="password" autoComplete="new-password" minLength={12} required /><small>12+ characters with uppercase, lowercase, number, and symbol.</small></label>
+            <label><span>Confirm new password</span><input name="confirmPassword" type="password" autoComplete="new-password" minLength={12} required /></label>
+            {error && <div className="form-error" role="alert">{error}</div>}
+            <button className="primary-button login-button" disabled={busy}>{busy ? <><LoaderCircle className="spin" size={18} /> Resetting</> : 'Reset password'}</button>
+            <button type="button" className="login-text-button" onClick={() => { setResetMode(false); setError(''); }}>Back to sign in</button>
+          </form> : <form onSubmit={submit} className="login-form">
             <label>
               <span>Email address</span>
               <input type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="email" required />
@@ -148,13 +190,15 @@ function LoginPage({ onSignedIn }: { onSignedIn: (user: User) => void }) {
               <span>Password</span>
               <input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" minLength={8} required />
             </label>
+            {resetMessage && <div className="form-success" role="status">{resetMessage}</div>}
             {error && <div className="form-error" role="alert">{error}</div>}
             <button className="primary-button login-button" disabled={busy}>
               {busy ? <><LoaderCircle className="spin" size={18} /> Signing in</> : <>Sign in <ChevronRight size={18} /></>}
             </button>
-          </form>
+            {api.hostedAuth && <button type="button" className="login-text-button" onClick={() => { setResetMode(true); setError(''); setResetMessage(''); }}>Reset password</button>}
+          </form>}
 
-          {api.demo && (
+          {api.demo && !resetMode && (
             <div className="demo-accounts">
               <div className="demo-heading"><span>Explore the demo</span><span>Password: Campus@123</span></div>
               <div className="demo-grid">
@@ -182,6 +226,7 @@ function StoryPoint({ icon: Icon, title, copy }: { icon: LucideIcon; title: stri
 
 function Portal({ user, onSignedOut }: { user: User; onSignedOut: () => void }) {
   const isStudent = user.role === 'student';
+  const placementAvailable = isStudent && (user.semester ?? 0) >= 5;
   const [page, setPage] = useState<PageKey>(isStudent ? 'overview' : 'operations');
   const [mobileNav, setMobileNav] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
@@ -197,6 +242,10 @@ function Portal({ user, onSignedOut }: { user: User; onSignedOut: () => void }) 
   useEffect(() => {
     api.getNotifications().then((data) => setNotifications(data.notifications)).catch(() => undefined);
   }, []);
+
+  useEffect(() => {
+    if (!placementAvailable && page === 'placements') setPage('overview');
+  }, [page, placementAvailable]);
 
   const navigate = (destination: PageKey) => {
     setPage(destination);
@@ -221,7 +270,7 @@ function Portal({ user, onSignedOut }: { user: User; onSignedOut: () => void }) 
             <>
               <NavItem icon={LayoutDashboard} label="Overview" active={page === 'overview'} onClick={() => navigate('overview')} />
               <NavItem icon={FileCheck2} label="Admission" active={page === 'admission'} onClick={() => navigate('admission')} />
-              <NavItem icon={BriefcaseBusiness} label="Placements" active={page === 'placements'} onClick={() => navigate('placements')} />
+              {placementAvailable && <NavItem icon={BriefcaseBusiness} label="Placements" active={page === 'placements'} onClick={() => navigate('placements')} />}
               <NavItem icon={Store} label="Campus store" active={page === 'store'} onClick={() => navigate('store')} />
               <NavItem icon={Printer} label="Print center" active={page === 'print'} onClick={() => navigate('print')} />
             </>
@@ -260,7 +309,7 @@ function Portal({ user, onSignedOut }: { user: User; onSignedOut: () => void }) 
         <main className="page-content">
           {isStudent && page === 'overview' && <StudentOverview user={user} onNavigate={navigate} />}
           {isStudent && page === 'admission' && <AdmissionPage notify={notify} />}
-          {isStudent && page === 'placements' && <PlacementsPage user={user} notify={notify} />}
+          {placementAvailable && page === 'placements' && <PlacementsPage user={user} notify={notify} />}
           {isStudent && page === 'store' && <StorePage notify={notify} />}
           {isStudent && page === 'print' && <PrintPage notify={notify} />}
           {!isStudent && <OperationsPage user={user} notify={notify} />}
@@ -282,37 +331,50 @@ function StudentOverview({ user, onNavigate }: { user: User; onNavigate: (page: 
   const [data, setData] = useState<DashboardData | null>(null);
   useEffect(() => { api.getDashboard().then(setData); }, []);
   if (!data) return <ContentLoader />;
+  const placementAvailable = (user.semester ?? 0) >= 5;
   const progress = data.admission?.documents.filter((document) => document.verified).length || 0;
   const totalDocs = data.admission?.documents.length || 1;
 
   return (
     <>
       <PageHeader eyebrow="Student dashboard" title={`Good ${new Date().getHours() < 12 ? 'morning' : 'afternoon'}, ${user.fullName.split(' ')[0]}.`} description="Here is what needs your attention across campus today." />
-      <section className="hero-strip">
-        <div>
-          <span className="eyebrow eyebrow-light"><Sparkles size={14} /> Your next step</span>
-          <h2>You're eligible for {data.upcomingDrives.filter((drive) => drive.eligible).length} upcoming placement drives.</h2>
-          <p>Your profile is complete and ready. Zoho applications close soon.</p>
-          <button className="light-button" onClick={() => onNavigate('placements')}>Explore drives <ChevronRight size={17} /></button>
-        </div>
-        <div className="hero-score"><span>{user.cgpa?.toFixed(2)}</span><small>Current CGPA</small><div><Check size={14} /> No active backlogs</div></div>
-      </section>
+      {placementAvailable ? (
+        <section className="hero-strip">
+          <div>
+            <span className="eyebrow eyebrow-light"><Sparkles size={14} /> Your next step</span>
+            <h2>You're eligible for {data.upcomingDrives.filter((drive) => drive.eligible).length} upcoming placement drives.</h2>
+            <p>Your verified academic profile is used to match you with active drives.</p>
+            <button className="light-button" onClick={() => onNavigate('placements')}>Explore drives <ChevronRight size={17} /></button>
+          </div>
+          <div className="hero-score"><span>{user.cgpa?.toFixed(2)}</span><small>Current CGPA</small><div><Check size={14} /> Placement profile active</div></div>
+        </section>
+      ) : (
+        <section className="hero-strip early-student-hero">
+          <div>
+            <span className="eyebrow eyebrow-light"><Sparkles size={14} /> Welcome to CampusConnect</span>
+            <h2>Your student account is ready.</h2>
+            <p>Track your admission, use campus services, and keep your details up to date.</p>
+            <button className="light-button" onClick={() => onNavigate('admission')}>View admission <ChevronRight size={17} /></button>
+          </div>
+          <div className="hero-score"><span>{user.semester || 1}</span><small>Current semester</small><div><Check size={14} /> Getting started</div></div>
+        </section>
+      )}
 
       <section className="metric-grid student-metrics">
         <MetricCard icon={FileCheck2} tone="sage" label="Admission" value={titleCase(data.admission?.status || 'Not started')} detail={`${progress} of ${totalDocs} documents verified`} onClick={() => onNavigate('admission')} />
-        <MetricCard icon={BriefcaseBusiness} tone="blue" label="Placement" value={`${data.upcomingDrives.filter((drive) => drive.eligible).length} eligible drives`} detail={`${data.upcomingDrives.filter((drive) => drive.applied).length} application submitted`} onClick={() => onNavigate('placements')} />
+        {placementAvailable && <MetricCard icon={BriefcaseBusiness} tone="blue" label="Placement" value={`${data.upcomingDrives.filter((drive) => drive.eligible).length} eligible drives`} detail={`${data.upcomingDrives.filter((drive) => drive.applied).length} application submitted`} onClick={() => onNavigate('placements')} />}
         <MetricCard icon={ShoppingBag} tone="amber" label="Store order" value={data.recentOrders[0]?.pickupToken || 'No active order'} detail={data.recentOrders[0] ? `Status: ${titleCase(data.recentOrders[0].status)}` : 'Campus essentials are in stock'} onClick={() => onNavigate('store')} />
         <MetricCard icon={Printer} tone="violet" label="Print center" value={data.recentPrintJobs[0]?.pickupToken || 'No active job'} detail={data.recentPrintJobs[0] ? `${titleCase(data.recentPrintJobs[0].status)} · ${data.recentPrintJobs[0].pageCount} pages` : 'Upload a PDF to get started'} onClick={() => onNavigate('print')} />
       </section>
 
       <div className="dashboard-columns">
-        <section className="panel">
+        {placementAvailable && <section className="panel">
           <PanelHeader title="Upcoming placement drives" action="View all" onAction={() => onNavigate('placements')} />
           <div className="drive-mini-list">
             {data.upcomingDrives.slice(0, 3).map((drive) => <DriveMini key={drive.id} drive={drive} />)}
           </div>
-        </section>
-        <section className="panel">
+        </section>}
+        <section className={`panel ${placementAvailable ? '' : 'dashboard-wide-panel'}`}>
           <PanelHeader title="Recent updates" action={`${data.notifications.filter((item) => !item.isRead).length} unread`} />
           <div className="updates-list">
             {data.notifications.slice(0, 4).map((item) => <UpdateItem key={item.id} item={item} />)}

@@ -360,6 +360,11 @@ export const api = {
     throw new Error('Check the username and password supplied by the admissions office.');
   },
 
+  async resetPassword(input: { email: string; dateOfBirth: string; phone: string; newPassword: string }): Promise<{ message: string }> {
+    if (!usesHostedAdmissions) throw new Error('Password reset is available on the published CampusConnect site.');
+    return request('/auth/reset-password', { method: 'POST', body: JSON.stringify(input) });
+  },
+
   async logout(): Promise<void> {
     if (!isDemo || hostedStudentSession) await request('/auth/logout', { method: 'POST' });
     demoSession = null;
@@ -553,6 +558,7 @@ export const api = {
   },
 
   async getPlacements(): Promise<{ drives: PlacementDrive[] }> {
+    if (hostedStudentSession && (demoSession?.semester ?? 0) < MINIMUM_PLACEMENT_SEMESTER) return { drives: [] };
     if (!isDemo) {
       const result = await request<{ drives: PlacementDriveResponse[] }>('/placements');
       return { drives: result.drives.map(normalizePlacementDrive) };
@@ -561,6 +567,9 @@ export const api = {
   },
 
   async applyToDrive(id: string): Promise<{ message: string }> {
+    if (hostedStudentSession && (demoSession?.semester ?? 0) < MINIMUM_PLACEMENT_SEMESTER) {
+      throw new Error('Placement services are available from semester 5.');
+    }
     if (!isDemo) return request(`/placements/${id}/apply`, { method: 'POST' });
     drives = drives.map((drive) => drive.id === id ? { ...drive, applied: true, applicationCount: (drive.applicationCount || 0) + 1 } : drive);
     return wait({ message: 'Application submitted successfully.' });
