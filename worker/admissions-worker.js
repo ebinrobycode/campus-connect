@@ -35,6 +35,30 @@ async function ensureSeedData(env) {
       .bind(account.id, account.email, account.fullName, salt, passwordHash, new Date().toISOString(), account.role)));
   }
 
+  const demoStudent = await env.DB.prepare("SELECT id FROM hosted_students WHERE id = 'user-student' LIMIT 1").first();
+  if (!demoStudent) {
+    const salt = randomHex(16);
+    const passwordHash = await hashPassword(DEMO_PASSWORD, salt);
+    await env.DB.batch([
+      env.DB.prepare(`INSERT OR IGNORE INTO hosted_students
+        (id, email, full_name, department, semester, password_salt, password_hash, created_at, role,
+         admission_number, phone, address, cgpa, active_backlogs, skills_json, verified_skills_json)
+        VALUES ('user-student', 'student@campusconnect.edu', 'Maya Thomas', 'Computer Science & Engineering', 7,
+          ?, ?, ?, 'student', 'CC23CSE142', '+91 98765 43210', 'Kochi, Kerala', 8.42, 0, ?, ?)`)
+        .bind(salt, passwordHash, new Date().toISOString(), JSON.stringify(['React', 'TypeScript', 'Node.js', 'SQL', 'Python']), JSON.stringify(['React', 'TypeScript', 'Node.js', 'SQL'])),
+      env.DB.prepare(`INSERT OR IGNORE INTO admission_submissions
+        (id, full_name, email, phone, date_of_birth, department, course_code, course_name, guardian_name,
+         guardian_phone, address, previous_qualification, aggregate_percentage, status, documents_json,
+         reviewer_notes, submitted_at, approved_user_id)
+        VALUES ('demo-admission-student', 'Maya Thomas', 'student@campusconnect.edu', '+91 98765 43210', '2003-04-12',
+          'Computer Science & Engineering', 'BTECH-CSE', 'B.Tech Computer Science & Engineering', 'Thomas Mathew',
+          '+91 98760 12345', 'Kochi, Kerala', 'Higher Secondary (Science)', 91.4, 'approved',
+          '[{"name":"Class 12 marksheet.pdf","verified":true},{"name":"Transfer certificate.pdf","verified":true}]',
+          'Application and submitted documents approved.', ?, 'user-student')`)
+        .bind(new Date(Date.now() - 2 * 86400000).toISOString()),
+    ]);
+  }
+
   const product = await env.DB.prepare('SELECT id FROM products LIMIT 1').first();
   if (!product) {
     const rows = [
