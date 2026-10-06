@@ -22,7 +22,7 @@ export const errorHandler: ErrorRequestHandler = (error, _request, response, _ne
   }
 
   if (error instanceof multer.MulterError) {
-    response.status(400).json({ message: error.code === 'LIMIT_FILE_SIZE' ? 'The file is larger than 10 MB.' : error.message });
+    response.status(400).json({ message: error.code === 'LIMIT_FILE_SIZE' ? 'The uploaded file is larger than the allowed limit.' : error.message });
     return;
   }
 

@@ -7,9 +7,8 @@ import multer from 'multer';
 import { PDFDocument } from 'pdf-lib';
 import type { PoolClient } from 'pg';
 import { z } from 'zod';
-import { config } from './config.js';
 import { pool, withTransaction } from './db.js';
-import { requireAuth, requireRole, SESSION_COOKIE, signSession } from './middleware/auth.js';
+import { clearSessionCookie, requireAuth, requireRole, setSessionCookie } from './middleware/auth.js';
 import { HttpError, notFound } from './middleware/errors.js';
 import { calculatePrintCost } from './services/pricing.js';
 import {
@@ -20,13 +19,21 @@ import {
   type PlacementDriveCriteria,
   type PlacementEligibilityEvaluation,
 } from './services/placement.js';
-import { readStoredFile, storeFile } from './services/storage.js';
+import { deleteStoredFile, readStoredFile, storeFile } from './services/storage.js';
 import {
   describeStoreOrderTransitionError,
   isStoreOrderTransitionAllowed,
   STORE_ORDER_ACTION_STATUSES,
   type StoreOrderStatus,
 } from './services/store-orders.js';
+import {
+  describeAdmissionTransitionError,
+  describePrintJobTransitionError,
+  isAdmissionTransitionAllowed,
+  isPrintJobTransitionAllowed,
+  type AdmissionWorkflowStatus,
+  type PrintJobWorkflowStatus,
+} from './services/workflows.js';
 import type { AuthenticatedRequest, SessionUser, UserRole } from './types.js';
 
 const router = Router();
@@ -39,8 +46,33 @@ const upload = multer({
     callback(null, file.mimetype === 'application/pdf');
   },
 });
+const profilePhotoUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024, files: 1 },
+  fileFilter: (_request, file, callback) => callback(null, ['image/jpeg', 'image/png', 'image/webp'].includes(file.mimetype)),
+});
 
 const loginSchema = z.object({ email: z.string().email().transform((value) => value.toLowerCase()), password: z.string().min(8).max(200) });
+const strongPasswordSchema = z.string().min(12).max(200)
+  .regex(/[a-z]/, 'Include a lowercase letter.')
+  .regex(/[A-Z]/, 'Include an uppercase letter.')
+  .regex(/[0-9]/, 'Include a number.')
+  .regex(/[^A-Za-z0-9]/, 'Include a symbol.');
+const resetPasswordSchema = z.object({
+  email: z.string().trim().email().max(254).transform((value) => value.toLowerCase()),
+  dateOfBirth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  phone: z.string().trim().min(7).max(24),
+  newPassword: strongPasswordSchema,
+}).strict();
+const changePasswordSchema = z.object({
+  currentPassword: z.string().min(8).max(200),
+  newPassword: strongPasswordSchema,
+}).strict();
+const profileSchema = z.object({
+  fullName: z.string().trim().min(2).max(120),
+  phone: z.string().trim().min(7).max(24),
+  address: z.string().trim().min(5).max(500),
+}).strict();
 const admissionSchema = z.object({
   courseId: z.string().uuid().optional(),
   guardianName: z.string().trim().min(2).max(120),
@@ -105,6 +137,7 @@ function routeId(value: string | string[] | undefined): string {
 }
 
 function publicUser(row: Record<string, unknown>) {
+  const profilePhotoUpdatedAt = row.profilePhotoUpdatedAt ? new Date(String(row.profilePhotoUpdatedAt)).valueOf() : undefined;
   return {
     id: row.id,
     email: row.email,
@@ -113,11 +146,27 @@ function publicUser(row: Record<string, unknown>) {
     admissionNumber: row.admissionNumber,
     department: row.department,
     semester: row.semester,
+    phone: row.phone || '',
+    address: row.address || '',
+    profilePhotoUrl: row.profilePhotoKey ? `/api/profile/photo${profilePhotoUpdatedAt ? `?v=${profilePhotoUpdatedAt}` : ''}` : undefined,
     cgpa: row.cgpa === null || row.cgpa === undefined ? undefined : Number(row.cgpa),
     activeBacklogs: row.activeBacklogs,
     skills: row.skills || [],
     verifiedSkills: row.verifiedSkills || [],
   };
+}
+
+function normalizedPhone(value: string): string {
+  return value.replace(/\D/g, '');
+}
+
+function isValidProfilePhoto(file: Express.Multer.File): boolean {
+  if (file.mimetype === 'image/jpeg') return file.buffer.length >= 3
+    && file.buffer[0] === 0xff && file.buffer[1] === 0xd8 && file.buffer[2] === 0xff;
+  if (file.mimetype === 'image/png') return file.buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  if (file.mimetype === 'image/webp') return file.buffer.subarray(0, 4).toString('ascii') === 'RIFF'
+    && file.buffer.subarray(8, 12).toString('ascii') === 'WEBP';
+  return false;
 }
 
 function applicationFromRow(row: Record<string, unknown>) {
@@ -232,6 +281,25 @@ function orderFromRow(row: Record<string, unknown>) {
   };
 }
 
+async function getUserById(userId: string, database: PoolClient | typeof pool = pool) {
+  const result = await database.query(
+    `SELECT u.id, u.email, u.full_name AS "fullName", u.role,
+            u.session_version AS "sessionVersion",
+            profile.admission_number AS "admissionNumber", profile.department,
+            profile.semester, profile.cgpa, profile.active_backlogs AS "activeBacklogs",
+            profile.skills, profile.verified_skills AS "verifiedSkills",
+            profile.phone, profile.address,
+            profile.profile_photo_key AS "profilePhotoKey",
+            profile.profile_photo_updated_at AS "profilePhotoUpdatedAt"
+       FROM users AS u
+       LEFT JOIN student_profiles AS profile ON profile.user_id = u.id
+      WHERE u.id = $1 AND u.is_active = TRUE`,
+    [userId],
+  );
+  if (!result.rows[0]) throw new HttpError(401, 'Your account is no longer active.');
+  return result.rows[0] as Record<string, unknown>;
+}
+
 async function audit(actorId: string, action: string, entityType: string, entityId?: string, metadata: object = {}) {
   await pool.query(
     'INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, metadata) VALUES ($1, $2, $3, $4, $5)',
@@ -278,10 +346,11 @@ async function getProfile(userId: string) {
     cgpa: string;
     activeBacklogs: number;
     department?: string;
+    semester: number | null;
     skills: string[];
     verifiedSkills: string[];
   }>(
-    `SELECT cgpa, active_backlogs AS "activeBacklogs", department, skills,
+    `SELECT cgpa, active_backlogs AS "activeBacklogs", department, semester, skills,
             verified_skills AS "verifiedSkills"
        FROM student_profiles WHERE user_id = $1`,
     [userId],
@@ -293,6 +362,7 @@ async function getProfile(userId: string) {
         cgpa: Number(row.cgpa),
         activeBacklogs: row.activeBacklogs,
         department: row.department,
+        semester: Number(row.semester || 0),
         skills: row.skills || [],
         verifiedSkills: row.verifiedSkills || [],
       }
@@ -301,6 +371,7 @@ async function getProfile(userId: string) {
         cgpa: 0,
         activeBacklogs: 0,
         department: undefined,
+        semester: 0,
         skills: [],
         verifiedSkills: [],
       };
@@ -497,31 +568,66 @@ router.post('/auth/login', authLimiter, async (request, response) => {
   const input = loginSchema.parse(request.body);
   const result = await pool.query(
     `SELECT u.id, u.email, u.password_hash AS "passwordHash", u.full_name AS "fullName", u.role,
+            u.session_version AS "sessionVersion",
             s.admission_number AS "admissionNumber", s.department, s.semester, s.cgpa,
             s.active_backlogs AS "activeBacklogs", s.skills,
-            s.verified_skills AS "verifiedSkills"
+            s.verified_skills AS "verifiedSkills", s.phone, s.address,
+            s.profile_photo_key AS "profilePhotoKey", s.profile_photo_updated_at AS "profilePhotoUpdatedAt"
        FROM users u LEFT JOIN student_profiles s ON s.user_id = u.id
       WHERE u.email = $1 AND u.is_active = TRUE`,
     [input.email],
   );
   const row = result.rows[0];
   if (!row || !(await bcrypt.compare(input.password, row.passwordHash))) throw new HttpError(401, 'Email or password is incorrect.');
-  const user = publicUser(row) as SessionUser;
-  const token = signSession(user);
-  response.cookie(SESSION_COOKIE, token, {
-    httpOnly: true,
-    secure: config.COOKIE_SECURE,
-    sameSite: 'lax',
-    maxAge: 8 * 60 * 60 * 1000,
-    path: '/',
-  });
+  const sessionUser: SessionUser = {
+    id: String(row.id), email: String(row.email), fullName: String(row.fullName), role: row.role,
+    sessionVersion: Number(row.sessionVersion),
+  };
+  setSessionCookie(response, sessionUser);
   await audit(String(row.id), 'login', 'session');
-  response.json({ user });
+  response.json({ user: publicUser(row) });
 });
 
 router.post('/auth/logout', (request, response) => {
-  response.clearCookie(SESSION_COOKIE, { path: '/', sameSite: 'lax', secure: config.COOKIE_SECURE });
+  clearSessionCookie(response);
   response.status(204).send();
+});
+
+router.post('/auth/reset-password', authLimiter, async (request, response) => {
+  const input = resetPasswordSchema.parse(request.body);
+  const accountResult = await pool.query<{
+    id: string;
+    fullName: string;
+    phone: string | null;
+    dateOfBirth: string | null;
+  }>(
+    `SELECT u.id, u.full_name AS "fullName", profile.phone,
+            profile.date_of_birth::text AS "dateOfBirth"
+       FROM users AS u
+       JOIN student_profiles AS profile ON profile.user_id = u.id
+      WHERE LOWER(u.email) = LOWER($1) AND u.role = 'student' AND u.is_active = TRUE`,
+    [input.email],
+  );
+  const account = accountResult.rows[0];
+  const matches = account
+    && account.dateOfBirth === input.dateOfBirth
+    && normalizedPhone(account.phone || '') === normalizedPhone(input.phone);
+  if (!matches) throw new HttpError(400, 'The account details do not match our records. Contact Admissions for help.');
+  const passwordHash = await bcrypt.hash(input.newPassword, 12);
+  await withTransaction(async (client) => {
+    await client.query(
+      `UPDATE users SET password_hash = $1, session_version = session_version + 1, updated_at = NOW()
+        WHERE id = $2`,
+      [passwordHash, account.id],
+    );
+    await client.query(
+      `INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, metadata)
+       VALUES ($1, 'password_reset', 'user', $1, '{}'::jsonb)`,
+      [account.id],
+    );
+  });
+  clearSessionCookie(response);
+  response.json({ message: 'Password reset successfully. Sign in with your new password.' });
 });
 
 router.get('/auth/me', requireAuth, async (request: AuthenticatedRequest, response) => {
@@ -529,7 +635,8 @@ router.get('/auth/me', requireAuth, async (request: AuthenticatedRequest, respon
   const result = await pool.query(
     `SELECT u.id, u.email, u.full_name AS "fullName", u.role, s.admission_number AS "admissionNumber",
             s.department, s.semester, s.cgpa, s.active_backlogs AS "activeBacklogs",
-            s.skills, s.verified_skills AS "verifiedSkills"
+            s.skills, s.verified_skills AS "verifiedSkills", s.phone, s.address,
+            s.profile_photo_key AS "profilePhotoKey", s.profile_photo_updated_at AS "profilePhotoUpdatedAt"
        FROM users u LEFT JOIN student_profiles s ON s.user_id = u.id WHERE u.id = $1 AND u.is_active = TRUE`,
     [session.id],
   );
@@ -606,21 +713,133 @@ router.post('/public/admission-links/:token/applications', publicAdmissionLimite
 
 router.use(requireAuth);
 
+router.patch('/profile', requireRole('student'), async (request: AuthenticatedRequest, response) => {
+  const user = authRequest(request);
+  const input = profileSchema.parse(request.body);
+  const row = await withTransaction(async (client) => {
+    await client.query(
+      'UPDATE users SET full_name = $1, updated_at = NOW() WHERE id = $2',
+      [input.fullName, user.id],
+    );
+    await client.query(
+      `UPDATE student_profiles SET phone = $1, address = $2, updated_at = NOW()
+        WHERE user_id = $3`,
+      [input.phone, input.address, user.id],
+    );
+    await client.query(
+      `INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, metadata)
+       VALUES ($1, 'profile_updated', 'user', $1, $2::jsonb)`,
+      [user.id, JSON.stringify({ fields: ['fullName', 'phone', 'address'] })],
+    );
+    return getUserById(user.id, client);
+  });
+  setSessionCookie(response, {
+    id: String(row.id), email: String(row.email), fullName: String(row.fullName), role: row.role as UserRole,
+    sessionVersion: Number(row.sessionVersion),
+  });
+  response.json({ user: publicUser(row) });
+});
+
+router.post('/profile/photo', requireRole('student'), profilePhotoUpload.single('photo'), async (request: AuthenticatedRequest, response) => {
+  const user = authRequest(request);
+  const file = request.file;
+  if (!file || !isValidProfilePhoto(file)) throw new HttpError(400, 'Choose a valid JPG, PNG, or WebP image up to 5 MB.');
+  const extension = file.mimetype === 'image/jpeg' ? 'jpg' : file.mimetype === 'image/png' ? 'png' : 'webp';
+  const key = `profile-photos/${user.id}/${randomUUID()}.${extension}`;
+  const current = await pool.query<{ profilePhotoKey: string | null }>(
+    'SELECT profile_photo_key AS "profilePhotoKey" FROM student_profiles WHERE user_id = $1',
+    [user.id],
+  );
+  if (!current.rows[0]) throw new HttpError(404, 'Student profile not found.');
+  await storeFile(key, file.buffer, file.mimetype);
+  try {
+    await pool.query(
+      `UPDATE student_profiles SET profile_photo_key = $1, profile_photo_content_type = $2,
+              profile_photo_updated_at = NOW(), updated_at = NOW()
+        WHERE user_id = $3`,
+      [key, file.mimetype, user.id],
+    );
+  } catch (error) {
+    await deleteStoredFile(key);
+    throw error;
+  }
+  if (current.rows[0].profilePhotoKey && current.rows[0].profilePhotoKey !== key) {
+    await deleteStoredFile(current.rows[0].profilePhotoKey).catch((error) => console.error('Could not remove old profile photo', error));
+  }
+  await audit(user.id, 'profile_photo_updated', 'user', user.id, { contentType: file.mimetype, size: file.size });
+  const row = await getUserById(user.id);
+  response.status(201).json({ user: publicUser(row) });
+});
+
+router.get('/profile/photo', requireRole('student'), async (request: AuthenticatedRequest, response) => {
+  const user = authRequest(request);
+  const result = await pool.query<{ key: string; contentType: string }>(
+    `SELECT profile_photo_key AS key, profile_photo_content_type AS "contentType"
+       FROM student_profiles WHERE user_id = $1`,
+    [user.id],
+  );
+  const photo = result.rows[0];
+  if (!photo?.key || !photo.contentType) throw new HttpError(404, 'Profile photo not found.');
+  const content = await readStoredFile(photo.key);
+  response.setHeader('Content-Type', photo.contentType);
+  response.setHeader('Cache-Control', 'private, max-age=3600');
+  response.setHeader('X-Content-Type-Options', 'nosniff');
+  response.send(content);
+});
+
+router.post('/auth/change-password', requireRole('student'), async (request: AuthenticatedRequest, response) => {
+  const user = authRequest(request);
+  const input = changePasswordSchema.parse(request.body);
+  const updated = await withTransaction(async (client) => {
+    const result = await client.query<{ passwordHash: string; sessionVersion: number }>(
+      `SELECT password_hash AS "passwordHash", session_version AS "sessionVersion"
+         FROM users WHERE id = $1 AND is_active = TRUE FOR UPDATE`,
+      [user.id],
+    );
+    const account = result.rows[0];
+    if (!account || !(await bcrypt.compare(input.currentPassword, account.passwordHash))) {
+      throw new HttpError(400, 'Your current password is incorrect.');
+    }
+    if (await bcrypt.compare(input.newPassword, account.passwordHash)) {
+      throw new HttpError(400, 'Choose a new password that is different from your current password.');
+    }
+    const passwordHash = await bcrypt.hash(input.newPassword, 12);
+    const update = await client.query<{ sessionVersion: number }>(
+      `UPDATE users SET password_hash = $1, session_version = session_version + 1, updated_at = NOW()
+        WHERE id = $2 RETURNING session_version AS "sessionVersion"`,
+      [passwordHash, user.id],
+    );
+    await client.query(
+      `INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, metadata)
+       VALUES ($1, 'password_changed', 'user', $1, '{}'::jsonb)`,
+      [user.id],
+    );
+    return update.rows[0];
+  });
+  setSessionCookie(response, { ...user, sessionVersion: Number(updated.sessionVersion) });
+  response.json({ message: 'Password changed successfully. Other sessions have been signed out.' });
+});
+
 router.get('/notifications', async (request: AuthenticatedRequest, response) => {
   const user = authRequest(request);
   const result = await pool.query(
-    `SELECT id, title, message, kind, is_read AS "isRead", created_at AS "createdAt"
-       FROM notifications
-      WHERE (user_id = $1 OR audience_role = $2::user_role)
+    `SELECT n.id, n.title, n.message, n.kind,
+            CASE WHEN n.user_id IS NOT NULL THEN n.is_read ELSE EXISTS (
+              SELECT 1 FROM notification_reads AS read
+               WHERE read.notification_id = n.id AND read.user_id = $1
+            ) END AS "isRead",
+            n.created_at AS "createdAt"
+       FROM notifications AS n
+      WHERE (n.user_id = $1 OR n.audience_role = $2::user_role)
         AND (
           $2::user_role <> 'student'
-          OR kind <> 'placement'
+          OR n.kind <> 'placement'
           OR EXISTS (
             SELECT 1 FROM student_profiles profile
              WHERE profile.user_id = $1 AND profile.semester >= $3
           )
         )
-      ORDER BY created_at DESC LIMIT 50`,
+      ORDER BY n.created_at DESC LIMIT 50`,
     [user.id, user.role, MINIMUM_PLACEMENT_SEMESTER],
   );
   response.json({ notifications: result.rows });
@@ -628,19 +847,33 @@ router.get('/notifications', async (request: AuthenticatedRequest, response) => 
 
 router.patch('/notifications/:id/read', async (request: AuthenticatedRequest, response) => {
   const user = authRequest(request);
-  await pool.query(
-    `UPDATE notifications SET is_read = TRUE
-      WHERE id = $1 AND (user_id = $2 OR audience_role = $3::user_role)
-        AND (
-          $3::user_role <> 'student'
-          OR kind <> 'placement'
-          OR EXISTS (
-            SELECT 1 FROM student_profiles profile
-             WHERE profile.user_id = $2 AND profile.semester >= $4
-          )
-        )`,
-    [routeId(request.params.id), user.id, user.role, MINIMUM_PLACEMENT_SEMESTER],
-  );
+  const notificationId = z.string().uuid().parse(routeId(request.params.id));
+  await withTransaction(async (client) => {
+    const result = await client.query<{ userId: string | null }>(
+      `SELECT n.user_id AS "userId" FROM notifications AS n
+        WHERE n.id = $1 AND (n.user_id = $2 OR n.audience_role = $3::user_role)
+          AND (
+            $3::user_role <> 'student'
+            OR n.kind <> 'placement'
+            OR EXISTS (
+              SELECT 1 FROM student_profiles profile
+               WHERE profile.user_id = $2 AND profile.semester >= $4
+            )
+          )`,
+      [notificationId, user.id, user.role, MINIMUM_PLACEMENT_SEMESTER],
+    );
+    const notification = result.rows[0];
+    if (!notification) throw new HttpError(404, 'Notification not found.');
+    if (notification.userId) {
+      await client.query('UPDATE notifications SET is_read = TRUE WHERE id = $1 AND user_id = $2', [notificationId, user.id]);
+    } else {
+      await client.query(
+        `INSERT INTO notification_reads (notification_id, user_id) VALUES ($1, $2)
+         ON CONFLICT (notification_id, user_id) DO NOTHING`,
+        [notificationId, user.id],
+      );
+    }
+  });
   response.status(204).send();
 });
 
@@ -696,11 +929,22 @@ router.post('/admissions/documents', requireRole('student'), upload.array('docum
 
 router.get('/placements', requireRole('student', 'placement_officer'), async (request: AuthenticatedRequest, response) => {
   const user = authRequest(request);
+  if (user.role === 'student') {
+    const profile = await getProfile(user.id);
+    if (profile.semester < MINIMUM_PLACEMENT_SEMESTER) {
+      response.json({ drives: [] });
+      return;
+    }
+  }
   response.json({ drives: await listDrives(user.role === 'student' ? user.id : undefined) });
 });
 
 router.post('/placements/:id/apply', requireRole('student'), async (request: AuthenticatedRequest, response) => {
   const user = authRequest(request);
+  const profile = await getProfile(user.id);
+  if (profile.semester < MINIMUM_PLACEMENT_SEMESTER) {
+    throw new HttpError(403, `Placement services are available from semester ${MINIMUM_PLACEMENT_SEMESTER}.`);
+  }
   const drives = await listDrives(user.id);
   const id = routeId(request.params.id);
   const drive = drives.find((item) => item.id === id);
@@ -972,17 +1216,22 @@ router.get('/dashboard', requireRole('student'), async (request: AuthenticatedRe
     listOrders(user.id),
     listPrintJobs(user.id),
     pool.query(
-      `SELECT id, title, message, kind, is_read AS "isRead", created_at AS "createdAt"
-         FROM notifications
-        WHERE (user_id = $1 OR audience_role = 'student')
+      `SELECT n.id, n.title, n.message, n.kind,
+              CASE WHEN n.user_id IS NOT NULL THEN n.is_read ELSE EXISTS (
+                SELECT 1 FROM notification_reads AS read
+                 WHERE read.notification_id = n.id AND read.user_id = $1
+              ) END AS "isRead",
+              n.created_at AS "createdAt"
+         FROM notifications AS n
+        WHERE (n.user_id = $1 OR n.audience_role = 'student')
           AND (
-            kind <> 'placement'
+            n.kind <> 'placement'
             OR EXISTS (
               SELECT 1 FROM student_profiles profile
                WHERE profile.user_id = $1 AND profile.semester >= $2
             )
           )
-        ORDER BY created_at DESC LIMIT 10`,
+        ORDER BY n.created_at DESC LIMIT 10`,
       [user.id, MINIMUM_PLACEMENT_SEMESTER],
     ),
   ]);
@@ -1033,16 +1282,34 @@ router.get('/admin/overview', requireRole(...staffRoles), async (request: Authen
 
 router.patch('/admin/admissions/:id', requireRole('admission_admin'), async (request: AuthenticatedRequest, response) => {
   const user = authRequest(request);
-  const id = routeId(request.params.id);
+  const id = z.string().uuid().parse(routeId(request.params.id));
   const input = z.object({ status: z.enum(['under_review', 'approved', 'rejected']), reviewerNotes: z.string().trim().max(1000).default('') }).parse(request.body);
-  const result = await pool.query(
-    `UPDATE admission_applications SET status = $1::admission_status, reviewer_notes = $2, reviewed_at = NOW(), updated_at = NOW()
-      WHERE id = $3 RETURNING student_id AS "studentId"`,
-    [input.status, input.reviewerNotes, id],
-  );
-  if (!result.rowCount) throw new HttpError(404, 'Admission application not found.');
-  await pool.query('INSERT INTO notifications (user_id, title, message, kind) VALUES ($1, $2, $3, $4)', [result.rows[0].studentId, 'Admission status updated', `Your application is now ${input.status.replace('_', ' ')}.`, 'admission']);
-  await audit(user.id, 'admission_status_updated', 'admission_application', id, input);
+  await withTransaction(async (client) => {
+    const result = await client.query<{ studentId: string; status: AdmissionWorkflowStatus }>(
+      `SELECT student_id AS "studentId", status FROM admission_applications WHERE id = $1 FOR UPDATE`,
+      [id],
+    );
+    const application = result.rows[0];
+    if (!application) throw new HttpError(404, 'Admission application not found.');
+    if (!isAdmissionTransitionAllowed(application.status, input.status)) {
+      throw new HttpError(409, describeAdmissionTransitionError(application.status, input.status));
+    }
+    await client.query(
+      `UPDATE admission_applications SET status = $1::admission_status, reviewer_notes = $2,
+              reviewed_at = NOW(), updated_at = NOW()
+        WHERE id = $3`,
+      [input.status, input.reviewerNotes, id],
+    );
+    await client.query(
+      'INSERT INTO notifications (user_id, title, message, kind) VALUES ($1, $2, $3, $4)',
+      [application.studentId, 'Admission status updated', `Your application is now ${input.status.replace('_', ' ')}.`, 'admission'],
+    );
+    await client.query(
+      `INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, metadata)
+       VALUES ($1, 'admission_status_updated', 'admission_application', $2, $3::jsonb)`,
+      [user.id, id, JSON.stringify({ previousStatus: application.status, ...input })],
+    );
+  });
   response.status(204).send();
 });
 
@@ -1247,6 +1514,9 @@ router.patch('/admin/admission-submissions/:id', requireRole('admission_admin'),
     throw new HttpError(400, 'Confirm that you reviewed the applicant details and documents before approving.');
   }
   const temporaryPassword = input.status === 'approved' ? `Cc${randomBytes(12).toString('base64url')}!7` : undefined;
+  const admissionNumber = input.status === 'approved'
+    ? `CC${new Date().getFullYear()}${randomBytes(4).toString('hex').toUpperCase()}`
+    : undefined;
   const result = await withTransaction(async (client) => {
     const submissionResult = await client.query(
       `SELECT a.*, c.code AS course_code FROM admission_submissions a
@@ -1272,29 +1542,36 @@ router.patch('/admin/admission-submissions/:id', requireRole('admission_admin'),
       }
       const studentId = studentUser.rows[0].id;
       await client.query(
-        `INSERT INTO student_profiles (user_id, date_of_birth, phone, department, semester)
-         VALUES ($1, $2, $3, $4, 1)`,
-        [studentId, submission.date_of_birth, submission.phone, submission.department],
+        `INSERT INTO student_profiles (user_id, admission_number, date_of_birth, phone, address, department, semester)
+         VALUES ($1, $2, $3, $4, $5, $6, 1)`,
+        [studentId, admissionNumber, submission.date_of_birth, submission.phone, submission.address, submission.department],
       );
+      const verifiedDocuments = ((submission.documents || []) as Array<Record<string, unknown>>)
+        .map((document) => ({ ...document, verified: true }));
       await client.query(
         `INSERT INTO admission_applications (
            student_id, course_id, status, guardian_name, guardian_phone, address,
            previous_qualification, aggregate_percentage, documents, submitted_at, reviewer_notes, reviewed_at
-         ) VALUES ($1, $2, 'under_review', $3, $4, $5, $6, $7, $8::jsonb, NOW(), $9, NOW())`,
+         ) VALUES ($1, $2, 'approved', $3, $4, $5, $6, $7, $8::jsonb, NOW(), $9, NOW())`,
         [studentId, submission.course_id, submission.guardian_name, submission.guardian_phone, submission.address,
-          submission.previous_qualification, submission.aggregate_percentage, JSON.stringify(submission.documents || []), input.reviewerNotes],
+          submission.previous_qualification, submission.aggregate_percentage, JSON.stringify(verifiedDocuments), input.reviewerNotes],
       );
       await client.query(
         `UPDATE admission_submissions SET status = 'approved', reviewer_notes = $1, reviewed_by = $2,
-          approved_user_id = $3, reviewed_at = NOW() WHERE id = $4`,
-        [input.reviewerNotes, user.id, studentId, id],
+          approved_user_id = $3, documents = $4::jsonb, reviewed_at = NOW() WHERE id = $5`,
+        [input.reviewerNotes, user.id, studentId, JSON.stringify(verifiedDocuments), id],
+      );
+      await client.query(
+        `INSERT INTO notifications (user_id, title, message, kind)
+         VALUES ($1, 'Admission approved', 'Your student account has been created. Change your temporary password after signing in.', 'admission')`,
+        [studentId],
       );
       await client.query(
         `INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, metadata)
          VALUES ($1, 'admission_applicant_approved', 'admission_submission', $2, $3::jsonb)`,
-        [user.id, id, JSON.stringify({ studentId, email: studentEmail, courseCode: submission.course_code })],
+        [user.id, id, JSON.stringify({ studentId, email: studentEmail, admissionNumber, courseCode: submission.course_code })],
       );
-      return { fullName: studentName, email: studentEmail };
+      return { fullName: studentName, email: studentEmail, admissionNumber };
     }
 
     await client.query(
@@ -1314,14 +1591,79 @@ router.patch('/admin/admission-submissions/:id', requireRole('admission_admin'),
   } : { status: input.status });
 });
 
+router.post('/admin/admission-submissions/:id/reset-credentials', requireRole('admission_admin'), async (request: AuthenticatedRequest, response) => {
+  const actor = authRequest(request);
+  const id = z.string().uuid().parse(routeId(request.params.id));
+  const temporaryPassword = `Cc${randomBytes(12).toString('base64url')}!7`;
+  const passwordHash = await bcrypt.hash(temporaryPassword, 12);
+  const student = await withTransaction(async (client) => {
+    const result = await client.query<{ userId: string; email: string; fullName: string }>(
+      `SELECT submission.approved_user_id AS "userId", users.email, users.full_name AS "fullName"
+         FROM admission_submissions AS submission
+         JOIN users ON users.id = submission.approved_user_id
+        WHERE submission.id = $1 AND submission.status = 'approved'
+        FOR UPDATE OF users`,
+      [id],
+    );
+    const account = result.rows[0];
+    if (!account) throw new HttpError(409, 'Approve this application before creating student credentials.');
+    await client.query(
+      `UPDATE users SET password_hash = $1, session_version = session_version + 1, updated_at = NOW()
+        WHERE id = $2`,
+      [passwordHash, account.userId],
+    );
+    await client.query(
+      `INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, metadata)
+       VALUES ($1, 'admission_temporary_credentials_reset', 'admission_submission', $2, $3::jsonb)`,
+      [actor.id, id, JSON.stringify({ studentId: account.userId, email: account.email })],
+    );
+    return account;
+  });
+  response.json({
+    credentials: {
+      username: student.email,
+      password: temporaryPassword,
+      fullName: student.fullName,
+      email: student.email,
+    },
+  });
+});
+
 router.patch('/admin/print-jobs/:id', requireRole('store_manager'), async (request: AuthenticatedRequest, response) => {
   const user = authRequest(request);
-  const id = routeId(request.params.id);
+  const id = z.string().uuid().parse(routeId(request.params.id));
   const input = z.object({ status: z.enum(['queued', 'printing', 'ready', 'collected', 'cancelled']) }).parse(request.body);
-  const result = await pool.query('UPDATE print_jobs SET status = $1::print_status, updated_at = NOW() WHERE id = $2 RETURNING student_id AS "studentId", pickup_token AS "pickupToken"', [input.status, id]);
-  if (!result.rowCount) throw new HttpError(404, 'Print job not found.');
-  if (input.status === 'ready') await pool.query('INSERT INTO notifications (user_id, title, message, kind) VALUES ($1, $2, $3, $4)', [result.rows[0].studentId, 'Print job is ready', `Collect it using token ${result.rows[0].pickupToken}.`, 'print']);
-  await audit(user.id, 'print_status_updated', 'print_job', id, input);
+  await withTransaction(async (client) => {
+    const result = await client.query<{ studentId: string; pickupToken: string; jobNumber: string; status: PrintJobWorkflowStatus }>(
+      `SELECT student_id AS "studentId", pickup_token AS "pickupToken",
+              job_number AS "jobNumber", status
+         FROM print_jobs WHERE id = $1 FOR UPDATE`,
+      [id],
+    );
+    const job = result.rows[0];
+    if (!job) throw new HttpError(404, 'Print job not found.');
+    if (!isPrintJobTransitionAllowed(job.status, input.status)) {
+      throw new HttpError(409, describePrintJobTransitionError(job.status, input.status));
+    }
+    await client.query('UPDATE print_jobs SET status = $1::print_status, updated_at = NOW() WHERE id = $2', [input.status, id]);
+    const notifications: Partial<Record<PrintJobWorkflowStatus, { title: string; message: string }>> = {
+      ready: { title: 'Print job is ready', message: `Collect ${job.jobNumber} using token ${job.pickupToken}.` },
+      collected: { title: 'Print job collected', message: `${job.jobNumber} has been marked as collected.` },
+      cancelled: { title: 'Print job cancelled', message: `${job.jobNumber} was cancelled by the print center.` },
+    };
+    const notification = notifications[input.status];
+    if (notification) {
+      await client.query(
+        'INSERT INTO notifications (user_id, title, message, kind) VALUES ($1, $2, $3, $4)',
+        [job.studentId, notification.title, notification.message, 'print'],
+      );
+    }
+    await client.query(
+      `INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, metadata)
+       VALUES ($1, 'print_status_updated', 'print_job', $2, $3::jsonb)`,
+      [user.id, id, JSON.stringify({ previousStatus: job.status, status: input.status })],
+    );
+  });
   response.status(204).send();
 });
 

@@ -4,7 +4,7 @@ import reactRefresh from 'eslint-plugin-react-refresh';
 import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
-  { ignores: ['dist', 'node_modules', 'coverage', 'uploads'] },
+  { ignores: ['dist', 'node_modules', 'coverage', 'uploads', 'tmp'] },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
@@ -52,8 +52,27 @@ export default tseslint.config(
     languageOptions: {
       globals: {
         console: 'readonly',
+        process: 'readonly',
+        setTimeout: 'readonly',
+        clearTimeout: 'readonly',
         window: 'readonly',
         document: 'readonly',
+      },
+    },
+  },
+  {
+    files: ['worker/**/*.js'],
+    languageOptions: {
+      globals: {
+        __CAMPUSCONNECT_STATIC_ASSETS__: 'readonly',
+        Blob: 'readonly',
+        crypto: 'readonly',
+        console: 'readonly',
+        FormData: 'readonly',
+        Request: 'readonly',
+        Response: 'readonly',
+        TextEncoder: 'readonly',
+        URL: 'readonly',
       },
     },
   },

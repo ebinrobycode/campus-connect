@@ -25,7 +25,7 @@ import type {
 
 const isDemo = import.meta.env.VITE_DEMO_MODE === 'true';
 const apiBase = import.meta.env.VITE_API_URL || '/api';
-const usesHostedAdmissions = isDemo && !['localhost', '127.0.0.1'].includes(window.location.hostname);
+const usesHostedBackend = isDemo && !['localhost', '127.0.0.1'].includes(window.location.hostname);
 const today = new Date();
 const isoDaysFromNow = (days: number) => new Date(today.getTime() + days * 86_400_000).toISOString();
 
@@ -341,28 +341,28 @@ const wait = <T>(value: T, delay = 240) => new Promise<T>((resolve) => setTimeou
 
 export const api = {
   demo: isDemo,
-  hostedAuth: usesHostedAdmissions,
+  hostedAuth: usesHostedBackend,
 
   async login(email: string, password: string): Promise<{ user: User }> {
     if (!isDemo) return request('/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) });
+    if (usesHostedBackend) {
+      const result = await request<{ user: User }>('/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) });
+      demoSession = result.user;
+      hostedStudentSession = true;
+      return result;
+    }
     const user = demoUsers[email.toLowerCase()];
     if (user && demoPasswords[email.toLowerCase()] === password) {
       demoSession = user;
       hostedStudentSession = false;
       return wait({ user });
     }
-    if (usesHostedAdmissions) {
-      const result = await request<{ user: User }>('/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) });
-      demoSession = result.user;
-      hostedStudentSession = true;
-      return result;
-    }
     throw new Error('Check the username and password supplied by the admissions office.');
   },
 
   async resetPassword(input: { email: string; dateOfBirth: string; phone: string; newPassword: string }): Promise<{ message: string }> {
-    if (!usesHostedAdmissions) throw new Error('Password reset is available on the published CampusConnect site.');
-    return request('/auth/reset-password', { method: 'POST', body: JSON.stringify(input) });
+    if (!isDemo || usesHostedBackend) return request('/auth/reset-password', { method: 'POST', body: JSON.stringify(input) });
+    throw new Error('Password reset requires the connected CampusConnect backend.');
   },
 
   async logout(): Promise<void> {
@@ -373,7 +373,7 @@ export const api = {
 
   async me(): Promise<{ user: User }> {
     if (!isDemo) return request('/auth/me');
-    if (usesHostedAdmissions) {
+    if (usesHostedBackend) {
       const result = await request<{ user: User }>('/auth/me');
       demoSession = result.user;
       hostedStudentSession = true;
@@ -432,19 +432,19 @@ export const api = {
   },
 
   async saveAdmission(input: Partial<Admission> & { submit?: boolean }): Promise<{ application: Admission }> {
-    if (!isDemo) return request('/admissions', { method: 'POST', body: JSON.stringify(input) });
+    if (!isDemo || usesHostedBackend) return request('/admissions', { method: 'POST', body: JSON.stringify(input) });
     Object.assign(admission, input, { status: input.submit ? 'submitted' : admission.status });
     return wait({ application: admission });
   },
 
   async getAdmissionIntake(): Promise<{ submissions: AdmissionSubmission[]; links: AdmissionFormLink[] }> {
-    if (!isDemo || usesHostedAdmissions) {
+    if (!isDemo || usesHostedBackend) {
       const [initialSubmissions, links] = await Promise.all([
         request<{ submissions: AdmissionSubmission[] }>('/admin/admission-submissions'),
         request<{ links: AdmissionFormLink[] }>('/admin/admission-links'),
       ]);
       let submissions = initialSubmissions;
-      if (usesHostedAdmissions && demoAdmissionSubmissions.length) {
+      if (usesHostedBackend && demoAdmissionSubmissions.length) {
         const registeredEmails = new Set(submissions.submissions.map((item) => item.email.toLowerCase()));
         const localOnly = demoAdmissionSubmissions.filter((item) => !registeredEmails.has(item.email.toLowerCase()));
         if (localOnly.length) {
@@ -462,7 +462,7 @@ export const api = {
   },
 
   async openAdmissionDocument(id: string, index: number): Promise<void> {
-    if (isDemo && !usesHostedAdmissions) {
+    if (isDemo && !usesHostedBackend) {
       const preview = window.open('about:blank', '_blank');
       if (!preview) throw new Error('Allow pop-ups for CampusConnect to view this PDF.');
       preview.opener = null;
@@ -484,7 +484,7 @@ export const api = {
   async createAdmissionFormLink(): Promise<{ link: AdmissionFormLink; url: string }> {
     let link: AdmissionFormLink;
     let token: string;
-    if (!isDemo || usesHostedAdmissions) {
+    if (!isDemo || usesHostedBackend) {
       const result = await request<{ link: AdmissionFormLink; token: string }>('/admin/admission-links', { method: 'POST' });
       link = result.link;
       token = result.token;
@@ -499,7 +499,7 @@ export const api = {
   },
 
   async getPublicAdmissionLink(token: string): Promise<{ expiresAt: string; courses: Course[] }> {
-    if (!isDemo || usesHostedAdmissions) {
+    if (!isDemo || usesHostedBackend) {
       const [result, courseResult] = await Promise.all([
         request<{ expiresAt: string }>(`/public/admission-links/${encodeURIComponent(token)}`),
         request<{ courses: Course[] }>('/courses'),
@@ -513,7 +513,7 @@ export const api = {
   },
 
   async submitPublicAdmission(token: string, input: AdmissionSubmissionInput, files: File[]): Promise<{ applicationId: string }> {
-    if (!isDemo || usesHostedAdmissions) {
+    if (!isDemo || usesHostedBackend) {
       const form = new FormData();
       Object.entries(input).forEach(([key, value]) => form.append(key, String(value)));
       files.forEach((file) => form.append('documents', file));
@@ -543,7 +543,7 @@ export const api = {
   },
 
   async importAdmissionCsv(students: AdmissionSubmissionInput[]): Promise<{ importedCount: number; skipped: Array<{ row: number; reason: string }> }> {
-    if (!isDemo || usesHostedAdmissions) return request('/admin/admissions/import', { method: 'POST', body: JSON.stringify({ students }) });
+    if (!isDemo || usesHostedBackend) return request('/admin/admissions/import', { method: 'POST', body: JSON.stringify({ students }) });
     const imported: AdmissionSubmission[] = [];
     const skipped: Array<{ row: number; reason: string }> = [];
     students.forEach((student, index) => {
@@ -560,7 +560,7 @@ export const api = {
   },
 
   async reviewAdmissionSubmission(id: string, input: { status: Exclude<AdmissionSubmissionStatus, 'submitted'>; reviewerNotes: string; documentsReviewed: boolean }): Promise<{ status: AdmissionSubmissionStatus; credentials?: AdmissionCredentials }> {
-    if (!isDemo || usesHostedAdmissions) return request(`/admin/admission-submissions/${id}`, { method: 'PATCH', body: JSON.stringify(input) });
+    if (!isDemo || usesHostedBackend) return request(`/admin/admission-submissions/${id}`, { method: 'PATCH', body: JSON.stringify(input) });
     const submission = demoAdmissionSubmissions.find((item) => item.id === id);
     if (!submission) throw new Error('Admission application not found.');
     if (submission.status === 'approved') throw new Error('This student account has already been created.');
@@ -580,7 +580,7 @@ export const api = {
   },
 
   async resetAdmissionCredentials(id: string): Promise<{ credentials: AdmissionCredentials }> {
-    if (!isDemo || usesHostedAdmissions) return request(`/admin/admission-submissions/${id}/reset-credentials`, { method: 'POST' });
+    if (!isDemo || usesHostedBackend) return request(`/admin/admission-submissions/${id}/reset-credentials`, { method: 'POST' });
     const submission = demoAdmissionSubmissions.find((item) => item.id === id);
     if (!submission || submission.status !== 'approved') throw new Error('Approve this application before creating student credentials.');
     const user = demoUsers[submission.email.toLowerCase()];
@@ -591,8 +591,7 @@ export const api = {
   },
 
   async getPlacements(): Promise<{ drives: PlacementDrive[] }> {
-    if (hostedStudentSession && (demoSession?.semester ?? 0) < MINIMUM_PLACEMENT_SEMESTER) return { drives: [] };
-    if (!isDemo) {
+    if (!isDemo || usesHostedBackend) {
       const result = await request<{ drives: PlacementDriveResponse[] }>('/placements');
       return { drives: result.drives.map(normalizePlacementDrive) };
     }
@@ -600,16 +599,13 @@ export const api = {
   },
 
   async applyToDrive(id: string): Promise<{ message: string }> {
-    if (hostedStudentSession && (demoSession?.semester ?? 0) < MINIMUM_PLACEMENT_SEMESTER) {
-      throw new Error('Placement services are available from semester 5.');
-    }
-    if (!isDemo) return request(`/placements/${id}/apply`, { method: 'POST' });
+    if (!isDemo || usesHostedBackend) return request(`/placements/${id}/apply`, { method: 'POST' });
     drives = drives.map((drive) => drive.id === id ? { ...drive, applied: true, applicationCount: (drive.applicationCount || 0) + 1 } : drive);
     return wait({ message: 'Application submitted successfully.' });
   },
 
   async createPlacementDrive(input: CreatePlacementDriveInput): Promise<{ drive: PlacementDrive }> {
-    if (!isDemo) {
+    if (!isDemo || usesHostedBackend) {
       const result = await request<{ drive: PlacementDriveResponse }>('/admin/placements', { method: 'POST', body: JSON.stringify(input) });
       return { drive: normalizePlacementDrive(result.drive) };
     }
@@ -627,12 +623,12 @@ export const api = {
   },
 
   async getProducts(): Promise<{ products: Product[]; orders: StoreOrder[] }> {
-    if (!isDemo) return request('/store/products');
+    if (!isDemo || usesHostedBackend) return request('/store/products');
     return wait({ products, orders });
   },
 
   async placeOrder(items: Array<{ productId: string; quantity: number }>): Promise<{ order: StoreOrder }> {
-    if (!isDemo) return request('/store/orders', { method: 'POST', body: JSON.stringify({ items, paymentMethod: 'counter' }) });
+    if (!isDemo || usesHostedBackend) return request('/store/orders', { method: 'POST', body: JSON.stringify({ items, paymentMethod: 'counter' }) });
     const orderItems = items.map((item) => {
       const product = products.find((entry) => entry.id === item.productId)!;
       return { productId: product.id, productName: product.name, quantity: item.quantity, unitPrice: product.price };
@@ -646,12 +642,12 @@ export const api = {
   },
 
   async getPrintJobs(): Promise<{ jobs: PrintJob[] }> {
-    if (!isDemo) return request('/print/jobs');
+    if (!isDemo || usesHostedBackend) return request('/print/jobs');
     return wait({ jobs: printJobs.filter((job) => job.studentName === 'Maya Thomas') });
   },
 
   async createPrintJob(form: FormData): Promise<{ job: PrintJob }> {
-    if (!isDemo) return request('/print/jobs', { method: 'POST', body: form });
+    if (!isDemo || usesHostedBackend) return request('/print/jobs', { method: 'POST', body: form });
     const file = form.get('file') as File;
     const copies = Number(form.get('copies') || 1);
     const color = form.get('color') === 'true';
@@ -671,12 +667,12 @@ export const api = {
   },
 
   async markNotificationRead(id: string): Promise<void> {
-    if (!isDemo) await request(`/notifications/${id}/read`, { method: 'PATCH' });
+    if (!isDemo || hostedStudentSession) await request(`/notifications/${id}/read`, { method: 'PATCH' });
     if (isDemo && demoSession) notificationsByUser[demoSession.id] = demoInbox().map((item) => item.id === id ? { ...item, isRead: true } : item);
   },
 
   async getPlacementAudience(driveId: string): Promise<PlacementAudience> {
-    if (!isDemo) {
+    if (!isDemo || usesHostedBackend) {
       const result = await request<{
         drive: PlacementDriveResponse;
         candidates: PlacementCandidateResponse[];
@@ -715,7 +711,7 @@ export const api = {
     driveId: string,
     input: { studentIds: string[]; title: string; message: string },
   ): Promise<SendPlacementNotificationResult> {
-    if (!isDemo) {
+    if (!isDemo || usesHostedBackend) {
       const result = await request<{ sentCount: number; duplicateStudentIds?: string[] }>(`/admin/placements/${driveId}/notifications`, { method: 'POST', body: JSON.stringify(input) });
       return {
         batchId: crypto.randomUUID(),
@@ -752,7 +748,7 @@ export const api = {
   },
 
   async getStaffOverview(): Promise<StaffOverview> {
-    if (!isDemo) {
+    if (!isDemo || usesHostedBackend) {
       const result = await request<StaffOverview & { drives: PlacementDriveResponse[] }>('/admin/overview');
       return { ...result, drives: result.drives.map(normalizePlacementDrive) };
     }
@@ -777,7 +773,10 @@ export const api = {
   },
 
   async updateAdmission(id: string, status: AdmissionStatus, reviewerNotes: string): Promise<void> {
-    if (!isDemo) await request(`/admin/admissions/${id}`, { method: 'PATCH', body: JSON.stringify({ status, reviewerNotes }) });
+    if (!isDemo || usesHostedBackend) {
+      await request(`/admin/admissions/${id}`, { method: 'PATCH', body: JSON.stringify({ status, reviewerNotes }) });
+      return;
+    }
     if (id === admission.id) {
       Object.assign(admission, { status, reviewerNotes });
       if (isDemo) addDemoNotification(admission.studentId, { title: `Admission ${titleForStatus(status)}`, message: reviewerNotes, kind: 'admission' });
@@ -785,19 +784,25 @@ export const api = {
   },
 
   async updatePrintJob(id: string, status: string): Promise<void> {
-    if (!isDemo) await request(`/admin/print-jobs/${id}`, { method: 'PATCH', body: JSON.stringify({ status }) });
+    if (!isDemo || usesHostedBackend) {
+      await request(`/admin/print-jobs/${id}`, { method: 'PATCH', body: JSON.stringify({ status }) });
+      return;
+    }
     const job = printJobs.find((item) => item.id === id);
     printJobs = printJobs.map((item) => item.id === id ? { ...item, status } : item);
     if (isDemo && job?.studentName === 'Maya Thomas' && ['ready', 'collected'].includes(status)) addDemoNotification('user-student', { title: status === 'ready' ? 'Print job ready' : 'Print job collected', message: status === 'ready' ? `Collect ${job.jobNumber} using token ${job.pickupToken}.` : `${job.jobNumber} has been marked as collected.`, kind: 'print' });
   },
 
   async updateProductStock(id: string, stock: number): Promise<void> {
-    if (!isDemo) await request(`/admin/products/${id}`, { method: 'PATCH', body: JSON.stringify({ stock }) });
+    if (!isDemo || usesHostedBackend) {
+      await request(`/admin/products/${id}`, { method: 'PATCH', body: JSON.stringify({ stock }) });
+      return;
+    }
     products = products.map((product) => product.id === id ? { ...product, stock } : product);
   },
 
   async updateStoreOrder(id: string, status: StoreOrderStatus): Promise<void> {
-    if (!isDemo) {
+    if (!isDemo || usesHostedBackend) {
       await request(`/admin/store-orders/${id}`, { method: 'PATCH', body: JSON.stringify({ status }) });
       return;
     }

@@ -1,6 +1,6 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { config } from '../config.js';
 
 let s3Client: S3Client | undefined;
@@ -40,4 +40,17 @@ export async function readStoredFile(key: string): Promise<Buffer> {
   const path = resolve(base, key);
   if (!path.startsWith(`${base}/`) && !path.startsWith(`${base}\\`)) throw new Error('Invalid storage key.');
   return readFile(path);
+}
+
+export async function deleteStoredFile(key: string): Promise<void> {
+  if (config.STORAGE_DRIVER === 's3') {
+    await getS3Client().send(new DeleteObjectCommand({ Bucket: config.AWS_S3_BUCKET, Key: key }));
+    return;
+  }
+  const base = resolve(config.UPLOAD_DIR);
+  const path = resolve(base, key);
+  if (!path.startsWith(`${base}/`) && !path.startsWith(`${base}\\`)) throw new Error('Invalid storage key.');
+  await unlink(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+  });
 }

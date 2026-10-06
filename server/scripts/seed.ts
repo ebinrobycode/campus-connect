@@ -18,6 +18,8 @@ async function upsertUser(email: string, fullName: string, role: string, passwor
 interface DemoStudentProfile {
   admissionNumber: string;
   phone: string;
+  dateOfBirth: string;
+  address: string;
   department: string;
   semester: number;
   cgpa: number;
@@ -29,11 +31,13 @@ interface DemoStudentProfile {
 async function upsertStudentProfile(userId: string, profile: DemoStudentProfile): Promise<void> {
   await pool.query(
     `INSERT INTO student_profiles (
-       user_id, admission_number, phone, department, semester, cgpa, active_backlogs, skills, verified_skills
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::text[], $9::text[])
+       user_id, admission_number, phone, date_of_birth, address, department, semester, cgpa, active_backlogs, skills, verified_skills
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text[], $11::text[])
      ON CONFLICT (user_id) DO UPDATE SET
        admission_number = EXCLUDED.admission_number,
        phone = EXCLUDED.phone,
+       date_of_birth = EXCLUDED.date_of_birth,
+       address = EXCLUDED.address,
        department = EXCLUDED.department,
        semester = EXCLUDED.semester,
        cgpa = EXCLUDED.cgpa,
@@ -45,6 +49,8 @@ async function upsertStudentProfile(userId: string, profile: DemoStudentProfile)
       userId,
       profile.admissionNumber,
       profile.phone,
+      profile.dateOfBirth,
+      profile.address,
       profile.department,
       profile.semester,
       profile.cgpa,
@@ -75,33 +81,33 @@ async function seed(): Promise<void> {
 
   await Promise.all([
     upsertStudentProfile(studentId, {
-      admissionNumber: 'CC23CSE142', phone: '+91 98765 43210', department: 'Computer Science & Engineering',
+      admissionNumber: 'CC23CSE142', phone: '+91 98765 43210', dateOfBirth: '2003-04-12', address: 'Kochi, Kerala', department: 'Computer Science & Engineering',
       semester: 7, cgpa: 8.42, activeBacklogs: 0,
       skills: ['TypeScript', 'React', 'Node.js', 'PostgreSQL', 'SQL'],
       verifiedSkills: ['TypeScript', 'React', 'Node.js', 'SQL'],
     }),
     upsertStudentProfile(arjunId, {
-      admissionNumber: 'CC23CSE118', phone: '+91 98765 43118', department: 'Computer Science & Engineering',
+      admissionNumber: 'CC23CSE118', phone: '+91 98765 43118', dateOfBirth: '2003-08-19', address: 'Thrissur, Kerala', department: 'Computer Science & Engineering',
       semester: 7, cgpa: 7.35, activeBacklogs: 0,
       skills: ['Java', 'Spring Boot', 'SQL', 'Docker'], verifiedSkills: ['Java', 'SQL'],
     }),
     upsertStudentProfile(fathimaId, {
-      admissionNumber: 'CC23ECE086', phone: '+91 98765 43086', department: 'Electronics & Communication',
+      admissionNumber: 'CC23ECE086', phone: '+91 98765 43086', dateOfBirth: '2003-02-08', address: 'Kozhikode, Kerala', department: 'Electronics & Communication',
       semester: 7, cgpa: 6.75, activeBacklogs: 0,
       skills: ['Java', 'SQL', 'Python'], verifiedSkills: ['Java', 'SQL'],
     }),
     upsertStudentProfile(neerajId, {
-      admissionNumber: 'CC23CSE167', phone: '+91 98765 43167', department: 'Computer Science & Engineering',
+      admissionNumber: 'CC23CSE167', phone: '+91 98765 43167', dateOfBirth: '2003-11-23', address: 'Alappuzha, Kerala', department: 'Computer Science & Engineering',
       semester: 7, cgpa: 7.62, activeBacklogs: 0,
       skills: ['TypeScript', 'React', 'Node.js', 'Git'], verifiedSkills: ['TypeScript', 'React', 'Node.js'],
     }),
     upsertStudentProfile(diyaId, {
-      admissionNumber: 'CC23ECE104', phone: '+91 98765 43104', department: 'Electronics & Communication',
+      admissionNumber: 'CC23ECE104', phone: '+91 98765 43104', dateOfBirth: '2003-06-17', address: 'Kottayam, Kerala', department: 'Electronics & Communication',
       semester: 7, cgpa: 8.10, activeBacklogs: 2,
       skills: ['C++', 'Embedded Systems', 'Python'], verifiedSkills: ['C++', 'Embedded Systems'],
     }),
     upsertStudentProfile(josephId, {
-      admissionNumber: 'CC23ME074', phone: '+91 98765 43074', department: 'Mechanical Engineering',
+      admissionNumber: 'CC23ME074', phone: '+91 98765 43074', dateOfBirth: '2003-01-29', address: 'Ernakulam, Kerala', department: 'Mechanical Engineering',
       semester: 7, cgpa: 7.85, activeBacklogs: 0,
       skills: ['C++', 'Embedded Systems', 'CAD'], verifiedSkills: ['C++', 'Embedded Systems'],
     }),

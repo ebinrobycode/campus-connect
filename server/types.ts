@@ -12,6 +12,7 @@ export interface SessionUser {
   email: string;
   fullName: string;
   role: UserRole;
+  sessionVersion: number;
 }
 
 export interface AuthenticatedRequest extends Request {
