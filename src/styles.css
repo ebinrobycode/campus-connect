@@ -459,6 +459,7 @@ tbody tr:last-child td { border-bottom: 0; }
 .review-actions > button { min-height: 36px; padding: 7px 10px; font-size: 8px; }
 .review-actions > button:last-child { margin-left: auto; }
 .credentials-dialog { width: min(500px, calc(100vw - 32px)); }
+.credential-account-email { color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
 .credential-security-note { display: flex; align-items: center; gap: 7px; padding: 9px 10px; border-radius: 8px; color: #6e7f76; background: #f2f6f3; font-size: 8px; }
 
 .public-admission-shell { min-height: 100vh; padding: 0 20px 28px; background: radial-gradient(circle at 10% 15%, rgba(39, 121, 91, .08), transparent 25%), #f5f7f3; }

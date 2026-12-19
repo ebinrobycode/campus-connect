@@ -217,12 +217,13 @@ async function requireRole(request, env, roles) {
 async function provisionStudent(env, row, requestedId) {
   const existing = await env.DB.prepare('SELECT id FROM hosted_students WHERE email = ? LIMIT 1').bind(row.email).first();
   const studentId = existing?.id || requestedId || crypto.randomUUID();
+  const temporaryLoginId = `CC-TEMP-${randomHex(4).toUpperCase()}`;
   const password = `Cc${randomHex(8)}!7`;
   const salt = randomHex(16);
   const passwordHash = await hashPassword(password, salt);
   await env.DB.prepare(`INSERT INTO hosted_students
-    (id, email, full_name, phone, address, department, semester, password_salt, password_hash, created_at, role, admission_number)
-    VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'student', ?)
+    (id, email, full_name, phone, address, department, semester, password_salt, password_hash, created_at, role, admission_number, temporary_login_id)
+    VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'student', ?, ?)
     ON CONFLICT(email) DO UPDATE SET
       full_name = excluded.full_name,
       phone = excluded.phone,
@@ -230,21 +231,27 @@ async function provisionStudent(env, row, requestedId) {
       department = excluded.department,
       role = 'student',
       admission_number = COALESCE(hosted_students.admission_number, excluded.admission_number),
+      temporary_login_id = excluded.temporary_login_id,
       password_salt = excluded.password_salt,
       password_hash = excluded.password_hash,
       session_version = hosted_students.session_version + 1`)
-    .bind(studentId, row.email, row.full_name, row.phone || '', row.address || '', row.department, salt, passwordHash, new Date().toISOString(), `CC${String(new Date().getUTCFullYear()).slice(-2)}${randomHex(3).toUpperCase()}`).run();
+    .bind(studentId, row.email, row.full_name, row.phone || '', row.address || '', row.department, salt, passwordHash, new Date().toISOString(), `CC${String(new Date().getUTCFullYear()).slice(-2)}${randomHex(3).toUpperCase()}`, temporaryLoginId).run();
+  const saved = await env.DB.prepare('SELECT password_salt, password_hash FROM hosted_students WHERE id = ? LIMIT 1').bind(studentId).first();
+  if (!saved || !secureEqual(await hashPassword(password, saved.password_salt), saved.password_hash)) {
+    throw new Error('Temporary credentials could not be verified. Please create them again.');
+  }
   return {
     studentId,
-    credentials: { username: row.email, password, fullName: row.full_name, email: row.email },
+    credentials: { username: temporaryLoginId, password, fullName: row.full_name, email: row.email },
   };
 }
 
 async function login(request, env) {
   const input = await request.json();
-  const email = clean(input.email, 200).toLowerCase();
+  const identifier = clean(input.email, 200);
   const password = String(input.password || '');
-  const row = email ? await env.DB.prepare('SELECT * FROM hosted_students WHERE email = ? LIMIT 1').bind(email).first() : null;
+  const row = identifier ? await env.DB.prepare(`SELECT * FROM hosted_students
+    WHERE LOWER(email) = LOWER(?) OR UPPER(temporary_login_id) = UPPER(?) LIMIT 1`).bind(identifier, identifier).first() : null;
   if (!row || !password || !secureEqual(await hashPassword(password, row.password_salt), row.password_hash)) {
     return json({ message: 'Check the username and temporary password supplied by the admissions office.' }, 401);
   }
@@ -294,7 +301,9 @@ async function resetPassword(request, env) {
         address = excluded.address,
         department = excluded.department,
         password_salt = excluded.password_salt,
-        password_hash = excluded.password_hash`)
+        password_hash = excluded.password_hash,
+        temporary_login_id = NULL,
+        session_version = hosted_students.session_version + 1`)
       .bind(studentId, email, admission.full_name, admission.phone || '', admission.address || '', admission.department, salt, passwordHash, new Date().toISOString()),
     env.DB.prepare('UPDATE admission_submissions SET approved_user_id = ? WHERE id = ?').bind(studentId, admission.id),
     env.DB.prepare('DELETE FROM hosted_student_sessions WHERE student_id = ?').bind(studentId),
@@ -344,6 +353,8 @@ async function changeStudentPassword(request, env) {
   await env.DB.batch([
     env.DB.prepare('UPDATE hosted_students SET password_salt = ?, password_hash = ? WHERE id = ?')
       .bind(salt, passwordHash, student.id),
+    env.DB.prepare('UPDATE hosted_students SET temporary_login_id = NULL, session_version = session_version + 1 WHERE id = ?')
+      .bind(student.id),
     env.DB.prepare('DELETE FROM hosted_student_sessions WHERE student_id = ? AND token_hash <> ?')
       .bind(student.id, currentTokenHash),
   ]);

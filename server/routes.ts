@@ -52,7 +52,7 @@ const profilePhotoUpload = multer({
   fileFilter: (_request, file, callback) => callback(null, ['image/jpeg', 'image/png', 'image/webp'].includes(file.mimetype)),
 });
 
-const loginSchema = z.object({ email: z.string().email().transform((value) => value.toLowerCase()), password: z.string().min(8).max(200) });
+const loginSchema = z.object({ email: z.string().trim().min(3).max(254), password: z.string().min(8).max(200) });
 const strongPasswordSchema = z.string().min(12).max(200)
   .regex(/[a-z]/, 'Include a lowercase letter.')
   .regex(/[A-Z]/, 'Include an uppercase letter.')
@@ -574,7 +574,8 @@ router.post('/auth/login', authLimiter, async (request, response) => {
             s.verified_skills AS "verifiedSkills", s.phone, s.address,
             s.profile_photo_key AS "profilePhotoKey", s.profile_photo_updated_at AS "profilePhotoUpdatedAt"
        FROM users u LEFT JOIN student_profiles s ON s.user_id = u.id
-      WHERE u.email = $1 AND u.is_active = TRUE`,
+      WHERE (LOWER(u.email) = LOWER($1) OR UPPER(u.temporary_login_id) = UPPER($1))
+        AND u.is_active = TRUE`,
     [input.email],
   );
   const row = result.rows[0];
@@ -616,7 +617,7 @@ router.post('/auth/reset-password', authLimiter, async (request, response) => {
   const passwordHash = await bcrypt.hash(input.newPassword, 12);
   await withTransaction(async (client) => {
     await client.query(
-      `UPDATE users SET password_hash = $1, session_version = session_version + 1, updated_at = NOW()
+      `UPDATE users SET password_hash = $1, temporary_login_id = NULL, session_version = session_version + 1, updated_at = NOW()
         WHERE id = $2`,
       [passwordHash, account.id],
     );
@@ -805,7 +806,7 @@ router.post('/auth/change-password', requireRole('student'), async (request: Aut
     }
     const passwordHash = await bcrypt.hash(input.newPassword, 12);
     const update = await client.query<{ sessionVersion: number }>(
-      `UPDATE users SET password_hash = $1, session_version = session_version + 1, updated_at = NOW()
+      `UPDATE users SET password_hash = $1, temporary_login_id = NULL, session_version = session_version + 1, updated_at = NOW()
         WHERE id = $2 RETURNING session_version AS "sessionVersion"`,
       [passwordHash, user.id],
     );
@@ -1514,6 +1515,7 @@ router.patch('/admin/admission-submissions/:id', requireRole('admission_admin'),
     throw new HttpError(400, 'Confirm that you reviewed the applicant details and documents before approving.');
   }
   const temporaryPassword = input.status === 'approved' ? `Cc${randomBytes(12).toString('base64url')}!7` : undefined;
+  const temporaryLoginId = input.status === 'approved' ? `CC-TEMP-${randomBytes(4).toString('hex').toUpperCase()}` : undefined;
   const admissionNumber = input.status === 'approved'
     ? `CC${new Date().getFullYear()}${randomBytes(4).toString('hex').toUpperCase()}`
     : undefined;
@@ -1532,9 +1534,9 @@ router.patch('/admin/admission-submissions/:id', requireRole('admission_admin'),
       let studentUser;
       try {
         studentUser = await client.query<{ id: string }>(
-          `INSERT INTO users (email, password_hash, full_name, role)
-           VALUES ($1, $2, $3, 'student') RETURNING id`,
-          [studentEmail, passwordHash, studentName],
+          `INSERT INTO users (email, password_hash, full_name, role, temporary_login_id)
+           VALUES ($1, $2, $3, 'student', $4) RETURNING id`,
+          [studentEmail, passwordHash, studentName, temporaryLoginId],
         );
       } catch (error) {
         if ((error as { code?: string }).code === '23505') throw new HttpError(409, 'A student account already exists for this email.');
@@ -1587,7 +1589,7 @@ router.patch('/admin/admission-submissions/:id', requireRole('admission_admin'),
   });
   response.json(result ? {
     status: 'approved',
-    credentials: { username: result.email, password: temporaryPassword, fullName: result.fullName, email: result.email },
+    credentials: { username: temporaryLoginId!, password: temporaryPassword, fullName: result.fullName, email: result.email },
   } : { status: input.status });
 });
 
@@ -1595,6 +1597,7 @@ router.post('/admin/admission-submissions/:id/reset-credentials', requireRole('a
   const actor = authRequest(request);
   const id = z.string().uuid().parse(routeId(request.params.id));
   const temporaryPassword = `Cc${randomBytes(12).toString('base64url')}!7`;
+  const temporaryLoginId = `CC-TEMP-${randomBytes(4).toString('hex').toUpperCase()}`;
   const passwordHash = await bcrypt.hash(temporaryPassword, 12);
   const student = await withTransaction(async (client) => {
     const result = await client.query<{ userId: string; email: string; fullName: string }>(
@@ -1608,9 +1611,9 @@ router.post('/admin/admission-submissions/:id/reset-credentials', requireRole('a
     const account = result.rows[0];
     if (!account) throw new HttpError(409, 'Approve this application before creating student credentials.');
     await client.query(
-      `UPDATE users SET password_hash = $1, session_version = session_version + 1, updated_at = NOW()
-        WHERE id = $2`,
-      [passwordHash, account.userId],
+      `UPDATE users SET password_hash = $1, temporary_login_id = $2,
+        session_version = session_version + 1, updated_at = NOW() WHERE id = $3`,
+      [passwordHash, temporaryLoginId, account.userId],
     );
     await client.query(
       `INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, metadata)
@@ -1621,7 +1624,7 @@ router.post('/admin/admission-submissions/:id/reset-credentials', requireRole('a
   });
   response.json({
     credentials: {
-      username: student.email,
+      username: temporaryLoginId,
       password: temporaryPassword,
       fullName: student.fullName,
       email: student.email,

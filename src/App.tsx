@@ -186,8 +186,8 @@ function LoginPage({ onSignedIn }: { onSignedIn: (user: User) => void }) {
             <button type="button" className="login-text-button" onClick={() => { setResetMode(false); setError(''); }}>Back to sign in</button>
           </form> : <form onSubmit={submit} className="login-form">
             <label>
-              <span>Email address</span>
-              <input type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="email" required />
+              <span>Email or temporary ID</span>
+              <input type="text" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="username" placeholder="name@college.edu or CC-TEMP-…" required />
             </label>
             <label>
               <span>Password</span>
