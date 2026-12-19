@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { cp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -30,5 +31,12 @@ await writeFile(
   path.join(root, 'dist', 'server', 'index.js'),
   template.replace('__CAMPUSCONNECT_STATIC_ASSETS__', JSON.stringify(assets)),
 );
-await cp(path.join(root, '.openai', 'hosting.json'), path.join(root, 'dist', '.openai', 'hosting.json'));
+// hosting.json carries the OpenAI Apps project id, so it is not committed.
+// Keep your own copy at .openai/hosting.json to build a deployable bundle.
+const hosting = path.join(root, '.openai', 'hosting.json');
+if (existsSync(hosting)) {
+  await cp(hosting, path.join(root, 'dist', '.openai', 'hosting.json'));
+} else {
+  console.warn('No .openai/hosting.json - building without OpenAI Apps hosting metadata.');
+}
 await cp(path.join(root, 'drizzle'), path.join(root, 'dist', '.openai', 'drizzle'), { recursive: true, force: true });
