@@ -10,3 +10,6 @@ coverage/
 tmp/
 campusconnect-site-*.tar.gz
 
+
+# OpenAI Apps hosting scratch
+.openai/
